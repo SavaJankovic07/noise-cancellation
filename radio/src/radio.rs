@@ -76,7 +76,7 @@ const CLIP: &[u8] = include_bytes!("../assets/squelch.s16");
 const CLIP_LEN: usize = CLIP.len() / 2;
 /// Key-up plays just the start of the clip, faded out.
 const KEY_UP: usize = RATE as usize / 20;
-/// Open mic: static plays while you talk (so voice-activity detection can still close).
+/// Open mic: static (and optionally squelch) follows your voice, so voice activity can still close.
 const TALK_LEVEL: f32 = 1e-5; // frame power, about -50 dBFS
 const TALK_HOLD: u32 = 30; // 300 ms
 
@@ -93,8 +93,11 @@ pub struct Radio {
     pub filter: bool,
     /// Push-to-talk mode: silent unless `held`.
     pub ptt: bool,
+    /// Without PTT: play the squelch when you start and stop talking.
+    pub vox_squelch: bool,
     held: Arc<AtomicBool>,
-    was_held: bool,
+    /// Last frame's transmit state: the key with PTT, voice detected without.
+    was_on: bool,
     /// Band-pass before and after the drive: clipping adds harmonics outside the band.
     voice: [Band; 2],
     hiss: [Band; 2],
@@ -115,7 +118,8 @@ impl Radio {
             filter: true,
             ptt: false,
             held,
-            was_held: false,
+            vox_squelch: false,
+            was_on: false,
             voice: Default::default(),
             hiss: Default::default(),
             tuned: (0.0, 0.0),
@@ -137,14 +141,15 @@ impl Radio {
             }
         }
         let key = self.held.load(Relaxed);
-        if self.ptt && p.squelch && key != self.was_held {
-            self.playing = (0, if key { KEY_UP } else { CLIP_LEN });
-        }
-        self.was_held = key;
-        let held = !self.ptt || key;
         let power = frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32;
         self.talk = if power > TALK_LEVEL { TALK_HOLD } else { self.talk.saturating_sub(1) };
-        let on_air = if self.ptt { held || self.playing.0 < self.playing.1 } else { self.talk > 0 };
+        let on = if self.ptt { key } else { self.talk > 0 };
+        if p.squelch && (self.ptt || self.vox_squelch) && on != self.was_on {
+            self.playing = (0, if on { KEY_UP } else { CLIP_LEN });
+        }
+        self.was_on = on;
+        let held = !self.ptt || key;
+        let on_air = on || self.playing.0 < self.playing.1;
 
         let k = p.drive * 20.0;
         let hold = 1 + (p.crush * 7.0).round() as u32;
@@ -305,6 +310,25 @@ mod tests {
         let after = (CLIP_LEN / FRAME + 2) * FRAME;
         assert!(tail[..after].iter().any(|&s| s.abs() > 0.01), "no release squelch");
         assert!(tail[after..].iter().all(|&s| s == 0.0), "voice or static leaked after the tail");
+    }
+
+    #[test]
+    fn voice_activity_plays_squelch_without_ptt() {
+        let quiet = |secs: f32| vec![0.0; (secs * RATE as f32) as usize];
+        let input = [quiet(0.2), sine(1000.0, 0.3), quiet(1.0)].concat();
+        let render = |vox| {
+            let (mut r, _) = radio(clean(), false);
+            r.vox_squelch = vox;
+            run(&mut r, &input)
+        };
+        let (plain, vox) = (render(false), render(true));
+        let ms = |t: usize| t * RATE as usize / 1000;
+        assert!(vox[..ms(200)].iter().all(|&s| s == 0.0), "squelch before any voice");
+        assert!((ms(200)..ms(250)).any(|i| (vox[i] - plain[i]).abs() > 0.01), "no key-up squelch");
+        // The tail starts once the 300 ms hold after the voice runs out.
+        let tail = ms(500 + 300 + 10)..ms(500 + 300 + 200);
+        assert!(tail.clone().any(|i| vox[i].abs() > 0.01), "no release squelch");
+        assert!(plain[tail].iter().all(|s| s.abs() < 1e-3), "open mic without vox should be quiet here");
     }
 
     #[test]

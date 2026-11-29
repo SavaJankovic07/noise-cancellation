@@ -69,6 +69,7 @@ Closing the window keeps the app running in the tray, so your virtual mic and pu
 | Volume | Output level. The output never clips past full scale |
 | Push to talk | Silent unless you hold the key. Plays a squelch click when you key up and a squelch tail when you release |
 | Hold to talk | On-screen push-to-talk button, for testing |
+| Squelch without push-to-talk | With push-to-talk off, plays the squelch when you start talking and 300 ms after you stop |
 
 With push-to-talk on, the virtual mic is silent while you're not transmitting. Set Discord to **Voice Activity** instead of using Discord's own push-to-talk, or the squelch tail gets cut off.
 

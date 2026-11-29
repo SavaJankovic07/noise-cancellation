@@ -37,6 +37,7 @@ struct Settings {
     params: Params,
     ptt: bool,
     ptt_key: ptt::Key,
+    vox_squelch: bool,
 }
 
 impl Default for Settings {
@@ -52,6 +53,7 @@ impl Default for Settings {
             params: Params::default(),
             ptt: false,
             ptt_key: ptt::Key::default(),
+            vox_squelch: false,
         }
     }
 }
@@ -268,7 +270,7 @@ impl App {
         live.gate.store(s.voice_gate, Relaxed);
         live.strength.store(s.strength as u8, Relaxed);
         let mut r = self.radio.lock().unwrap();
-        (r.params, r.filter, r.ptt) = (s.params, s.filter, s.ptt);
+        (r.params, r.filter, r.ptt, r.vox_squelch) = (s.params, s.filter, s.ptt, s.vox_squelch);
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -363,12 +365,13 @@ impl App {
         ui.separator();
         ui.heading("Push to talk");
         ui.checkbox(&mut s.ptt, "On (silent unless you hold the key)");
-        ui.add_enabled_ui(s.ptt, |ui| {
-            self.ptt.ui(ui, &mut s.ptt_key);
-            ui.checkbox(&mut s.params.squelch, "Squelch sounds at start and end");
+        ui.add_enabled_ui(s.ptt, |ui| self.ptt.ui(ui, &mut s.ptt_key));
+        ui.checkbox(&mut s.params.squelch, "Squelch sounds at start and end");
+        ui.add_enabled_ui(s.params.squelch, |ui| {
+            ui.add(egui::Slider::new(&mut s.params.squelch_db, radio::SQUELCH).suffix(" dB").text("Squelch volume"));
             ui.add_enabled(
-                s.params.squelch,
-                egui::Slider::new(&mut s.params.squelch_db, radio::SQUELCH).suffix(" dB").text("Squelch volume"),
+                !s.ptt,
+                egui::Checkbox::new(&mut s.vox_squelch, "Without push-to-talk: play them when you start and stop talking"),
             );
         });
         ui.horizontal(|ui| {
