@@ -1,0 +1,37 @@
+[package]
+name = "noise-cancellation"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model"] }
+ndarray = "0.15" # must match deep_filter's ndarray
+# deep_filter needs tract built on ndarray 0.15; tract > 0.21.4 moved to 0.16 and breaks it
+tract-core = "=0.21.4"
+tract-onnx = "=0.21.4"
+tract-pulse = "=0.21.4"
+tract-hir = "=0.21.4"
+nnnoiseless = { version = "0.5.2", default-features = false }
+ringbuf = "0.6"
+tray-icon = { version = "0.27", default-features = false } # Linux adds ksni below
+global-hotkey = "0.10"
+auto-launch = "0.6"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+dirs = "7"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18.2", features = ["pipewire"] }
+pipewire = "0.10.1"
+tray-icon = { version = "0.27", default-features = false, features = ["ksni"] } # D-Bus tray, no GTK
+
+[target.'cfg(windows)'.dependencies]
+cpal = "0.18.2"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+lto = "thin"
+
+# tract is unusably slow unoptimized; keep deps fast in dev/test builds
+[profile.dev.package."*"]
+opt-level = 3
