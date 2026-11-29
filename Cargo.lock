@@ -2353,13 +2353,11 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "noise-cancellation"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
- "auto-launch",
  "cpal",
  "deep_filter",
  "dirs 7.0.0",
- "global-hotkey",
  "ndarray",
  "nnnoiseless",
  "pipewire",
@@ -3393,7 +3391,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "radio-voice-changer"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ashpd",
  "async-io",

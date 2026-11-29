@@ -1,0 +1,339 @@
+//! Global keys (push-to-talk, mute). They run outside the GUI loop, so they work while the
+//! window is closed.
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Key {
+    /// X11 hotkey, and the suggested key for the Wayland portal, e.g. "F8".
+    pub name: String,
+    /// Windows virtual-key code; mouse buttons included.
+    pub vk: u8,
+}
+
+impl Key {
+    pub fn new(name: &str, vk: u8) -> Self {
+        Self { name: name.into(), vk }
+    }
+}
+
+impl Default for Key {
+    fn default() -> Self {
+        Key::new("F8", 0x77) // VK_F8
+    }
+}
+
+/// Called with true on press and false on release.
+pub type OnKey = Box<dyn Fn(bool) + Send + Sync>;
+
+#[cfg_attr(windows, allow(dead_code))] // id/description are for the Wayland portal
+pub struct Binding {
+    pub key: Key,
+    /// Portal shortcut id.
+    pub id: &'static str,
+    /// Shown in the desktop's shortcut settings.
+    pub description: &'static str,
+    pub on: OnKey,
+}
+
+/// Only report changes: X11 auto-repeat sends extra presses, which would re-fire a toggle.
+fn edges(on: OnKey) -> OnKey {
+    let last = AtomicBool::new(false);
+    Box::new(move |down| {
+        if last.swap(down, Relaxed) != down {
+            on(down)
+        }
+    })
+}
+
+#[cfg(windows)]
+pub use windows::Hotkeys;
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU8;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyNameTextW, MAPVK_VK_TO_VSC, MapVirtualKeyW};
+
+    /// Polls keys instead of registering hotkeys: works for mouse buttons, and the game
+    /// still receives the key.
+    pub struct Hotkeys {
+        /// Per binding; 0 while waiting for the user to press the key to bind.
+        keys: Vec<Arc<AtomicU8>>,
+    }
+
+    impl Hotkeys {
+        pub fn new(bindings: Vec<Binding>) -> Self {
+            let keys = bindings
+                .into_iter()
+                .map(|b| {
+                    let shared = Arc::new(AtomicU8::new(b.key.vk));
+                    let (key, on) = (shared.clone(), edges(b.on));
+                    std::thread::spawn(move || poll(&key, &on));
+                    shared
+                })
+                .collect();
+            Self { keys }
+        }
+
+        /// The key picker for binding `i`.
+        pub fn ui(&mut self, ui: &mut egui::Ui, i: usize, key: &mut Key) {
+            ui.horizontal(|ui| match self.keys[i].load(Relaxed) {
+                0 => {
+                    ui.label("Press a key or mouse button… (Esc cancels)");
+                }
+                vk => {
+                    key.vk = vk;
+                    ui.label(format!("Key: {}", name(vk)));
+                    if ui.button("Bind…").clicked() {
+                        self.keys[i].store(0, Relaxed);
+                    }
+                }
+            });
+        }
+    }
+
+    fn down(vk: u8) -> bool {
+        // SAFETY: plain Win32 call; the high bit means "down right now".
+        unsafe { GetAsyncKeyState(vk as i32) < 0 }
+    }
+
+    fn poll(key: &AtomicU8, on: &OnKey) {
+        let (mut last, mut was_down, mut before) = (key.load(Relaxed), false, None::<[bool; 256]>);
+        loop {
+            match key.load(Relaxed) {
+                0 => {
+                    // Skip 1 (left click): that's the click on "Bind…".
+                    let now: [bool; 256] = std::array::from_fn(|v| v > 1 && down(v as u8));
+                    if let Some(prev) = before
+                        && let Some(v) = (0..256).find(|&v| now[v] && !prev[v])
+                    {
+                        key.store(if v == 0x1B { last } else { v as u8 }, Relaxed); // Esc cancels
+                    }
+                    before = Some(now);
+                }
+                vk => {
+                    (last, before) = (vk, None);
+                    let d = down(vk);
+                    if d != was_down {
+                        was_down = d;
+                        on(d); // only on change, so the on-screen button still works
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn name(vk: u8) -> String {
+        match vk {
+            2 => "Right mouse".into(),
+            4 => "Middle mouse".into(),
+            5 => "Mouse 4 (back)".into(),
+            6 => "Mouse 5 (forward)".into(),
+            _ => {
+                let mut buf = [0u16; 64];
+                // SAFETY: buf outlives the call and its length is passed.
+                let n = unsafe {
+                    GetKeyNameTextW((MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) << 16) as i32, buf.as_mut_ptr(), 64)
+                };
+                match n > 0 {
+                    true => String::from_utf16_lossy(&buf[..n as usize]),
+                    false => format!("Key {vk}"),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::Hotkeys;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut, Shortcut};
+    use futures_util::StreamExt;
+    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+    use std::sync::{Arc, Mutex};
+
+    pub enum Hotkeys {
+        /// global-hotkey has one event handler per process, so it dispatches by hotkey id.
+        X11 { manager: Option<GlobalHotKeyManager>, ids: Arc<Mutex<Vec<Option<u32>>>>, hotkeys: Vec<Option<HotKey>>, errors: Vec<String> },
+        /// Wayland apps can't grab keys; the desktop's shortcut portal does it for us.
+        /// Per binding: the bound key, or why there is none.
+        Portal(Arc<Mutex<Vec<String>>>),
+    }
+
+    impl Hotkeys {
+        pub fn new(bindings: Vec<Binding>) -> Self {
+            let n = bindings.len();
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                let status = Arc::new(Mutex::new(vec!["Connecting to the shortcut portal…".to_string(); n]));
+                let s = status.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = async_io::block_on(portal(bindings, &s)) {
+                        let msg = format!(
+                            "Shortcut portal failed: {e}\nFor push-to-talk, bind `radio-voice-changer --ptt` (toggles) in your desktop's shortcut settings."
+                        );
+                        s.lock().unwrap().fill(msg);
+                    }
+                });
+                return Hotkeys::Portal(status);
+            }
+            let manager = GlobalHotKeyManager::new().map_err(|e| eprintln!("hotkeys disabled: {e}")).ok();
+            let ids = Arc::new(Mutex::new(vec![None; n]));
+            let names: Vec<String> = bindings.iter().map(|b| b.key.name.clone()).collect();
+            let ons: Vec<OnKey> = bindings.into_iter().map(|b| edges(b.on)).collect();
+            let lookup = ids.clone();
+            GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+                let i = lookup.lock().unwrap().iter().position(|id| *id == Some(e.id));
+                if let Some(i) = i {
+                    ons[i](e.state == HotKeyState::Pressed);
+                }
+            }));
+            let mut keys = Hotkeys::X11 { manager, ids, hotkeys: vec![None; n], errors: vec![String::new(); n] };
+            for (i, name) in names.iter().enumerate() {
+                keys.register(i, name);
+            }
+            keys
+        }
+
+        fn register(&mut self, i: usize, spec: &str) {
+            let Hotkeys::X11 { manager: Some(manager), ids, hotkeys, errors } = self else { return };
+            if let Some(old) = hotkeys[i].take() {
+                let _ = manager.unregister(old);
+            }
+            ids.lock().unwrap()[i] = None;
+            let res = spec.parse::<HotKey>().map_err(|e| e.to_string());
+            match res.and_then(|h| manager.register(h).map(|_| h).map_err(|e| e.to_string())) {
+                Ok(h) => {
+                    (hotkeys[i], errors[i]) = (Some(h), String::new());
+                    ids.lock().unwrap()[i] = Some(h.id());
+                }
+                Err(e) => errors[i] = format!("Can't use {spec:?}: {e}"),
+            }
+        }
+
+        /// The key picker for binding `i`.
+        pub fn ui(&mut self, ui: &mut egui::Ui, i: usize, key: &mut Key) {
+            match self {
+                Hotkeys::Portal(status) => {
+                    ui.label(status.lock().unwrap()[i].as_str());
+                    ui.small(
+                        "Change keys in System Settings → Shortcuts. For a mouse button, map it to that key \
+                         (KDE: System Settings → Mouse → extra buttons).",
+                    );
+                }
+                Hotkeys::X11 { errors, .. } => {
+                    let error = errors[i].clone();
+                    let edit = ui.horizontal(|ui| {
+                        ui.label("Key:");
+                        ui.text_edit_singleline(&mut key.name)
+                    });
+                    if edit.inner.lost_focus() {
+                        self.register(i, &key.name);
+                    }
+                    if !error.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    ui.small("e.g. F8, CapsLock, Ctrl+Shift+T. Press Enter to apply. X11 can't bind mouse buttons.");
+                }
+            }
+        }
+    }
+
+    /// Updates the status of every binding mentioned in `shortcuts`.
+    fn show(ids: &[&str], shortcuts: &[Shortcut], status: &Mutex<Vec<String>>) {
+        let mut status = status.lock().unwrap();
+        for s in shortcuts {
+            if let Some(i) = ids.iter().position(|id| *id == s.id()) {
+                status[i] = match s.trigger_description() {
+                    "" => "No key set yet: assign one in System Settings → Shortcuts.".into(),
+                    k => format!("Key: {k}"),
+                };
+            }
+        }
+    }
+
+    enum Event {
+        Key(String, bool),
+        Changed(Vec<Shortcut>),
+    }
+
+    async fn portal(bindings: Vec<Binding>, status: &Mutex<Vec<String>>) -> ashpd::Result<()> {
+        if let Err(e) = install_desktop_file() {
+            eprintln!("can't write the .desktop file: {e}");
+        }
+        ashpd::register_host_app(crate::APP_ID.parse().expect("valid app id")).await?;
+        let gs = GlobalShortcuts::new().await?;
+        let session = gs.create_session(Default::default()).await?;
+        let new: Vec<_> = bindings
+            .iter()
+            .map(|b| NewShortcut::new(b.id, b.description).preferred_trigger(b.key.name.as_str()))
+            .collect();
+        let bound = gs.bind_shortcuts(&session, &new, None, Default::default()).await?.response()?;
+        let ids: Vec<&str> = bindings.iter().map(|b| b.id).collect();
+        show(&ids, bound.shortcuts(), status);
+        let ons: Vec<OnKey> = bindings.into_iter().map(|b| edges(b.on)).collect();
+
+        let on = gs.receive_activated().await?.map(|a| Event::Key(a.shortcut_id().into(), true));
+        let off = gs.receive_deactivated().await?.map(|d| Event::Key(d.shortcut_id().into(), false));
+        let changed = gs.receive_shortcuts_changed().await?.map(|c| Event::Changed(c.shortcuts().to_vec()));
+        let mut events = futures_util::stream::select(futures_util::stream::select(on, off), changed);
+        while let Some(event) = events.next().await {
+            match event {
+                Event::Key(id, down) => {
+                    if let Some(i) = ids.iter().position(|i| *i == id) {
+                        ons[i](down);
+                    }
+                }
+                Event::Changed(shortcuts) => show(&ids, &shortcuts, status),
+            }
+        }
+        Ok(())
+    }
+
+    /// The portal only serves apps with an ID, and the ID needs a matching .desktop file.
+    /// This also puts the app in the launcher menu.
+    fn install_desktop_file() -> std::io::Result<()> {
+        let exe = std::env::current_exe()?;
+        let dir = dirs::data_dir().ok_or(std::io::ErrorKind::NotFound)?.join("applications");
+        let path = dir.join(format!("{}.desktop", crate::APP_ID));
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Radio Voice Changer\nComment=Radio voice effect for your microphone\n\
+             Exec=\"{}\"\nIcon=audio-input-microphone\nCategories=AudioVideo;Audio;\nTerminal=false\n",
+            exe.display()
+        );
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(&entry) {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&path, entry)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn repeats_fire_once() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let count = n.clone();
+        let on = edges(Box::new(move |down| {
+            if down {
+                count.fetch_add(1, Relaxed);
+            }
+        }));
+        for down in [true, true, true, false, true, false, false] {
+            on(down);
+        }
+        assert_eq!(n.load(Relaxed), 2); // auto-repeat presses don't re-toggle mute
+    }
+}

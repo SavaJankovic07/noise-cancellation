@@ -96,6 +96,9 @@ pub struct Radio {
     /// Without PTT: play the squelch when you start and stop talking.
     pub vox_squelch: bool,
     held: Arc<AtomicBool>,
+    /// Silences everything, squelch and static included.
+    muted: Arc<AtomicBool>,
+    mute_gain: f32,
     /// Last frame's transmit state: the key with PTT, voice detected without.
     was_on: bool,
     /// Band-pass before and after the drive: clipping adds harmonics outside the band.
@@ -112,8 +115,10 @@ pub struct Radio {
 }
 
 impl Radio {
-    pub fn new(held: Arc<AtomicBool>) -> Self {
+    pub fn new(held: Arc<AtomicBool>, muted: Arc<AtomicBool>) -> Self {
         Self {
+            muted,
+            mute_gain: 1.0,
             params: Params::default(),
             filter: true,
             ptt: false,
@@ -161,6 +166,7 @@ impl Radio {
         let (squelch, volume) = (db(p.squelch_db), db(p.volume_db));
         let (v0, v1) = (self.voice_gain, held as u8 as f32);
         let (a0, a1) = (self.air_gain, on_air as u8 as f32);
+        let (m0, m1) = (self.mute_gain, !self.muted.load(Relaxed) as u8 as f32);
         for (i, s) in frame.iter_mut().enumerate() {
             let t = (i + 1) as f32 / FRAME as f32; // linear ramps across the frame avoid clicks
             let mut x = *s;
@@ -188,9 +194,9 @@ impl Radio {
                 x += clip(pos) * squelch * fade;
                 self.playing.0 += 1;
             }
-            *s = (x * volume).clamp(-1.0, 1.0);
+            *s = (x * volume * (m0 + (m1 - m0) * t)).clamp(-1.0, 1.0);
         }
-        (self.voice_gain, self.air_gain) = (v1, a1);
+        (self.voice_gain, self.air_gain, self.mute_gain) = (v1, a1, m1);
     }
 
     fn noise(&mut self) -> f32 {
@@ -253,7 +259,7 @@ mod tests {
 
     fn radio(params: Params, ptt: bool) -> (Radio, Arc<AtomicBool>) {
         let held = Arc::new(AtomicBool::new(false));
-        let mut r = Radio::new(held.clone());
+        let mut r = Radio::new(held.clone(), Arc::default());
         r.params = params;
         r.ptt = ptt;
         (r, held)
@@ -329,6 +335,19 @@ mod tests {
         let tail = ms(500 + 300 + 10)..ms(500 + 300 + 200);
         assert!(tail.clone().any(|i| vox[i].abs() > 0.01), "no release squelch");
         assert!(plain[tail].iter().all(|s| s.abs() < 1e-3), "open mic without vox should be quiet here");
+    }
+
+    #[test]
+    fn mute_silences_squelch_and_static_too() {
+        let (held, muted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let mut r = Radio::new(held.clone(), muted.clone());
+        r.ptt = true;
+        muted.store(true, Relaxed);
+        held.store(true, Relaxed); // key-up squelch + static would play now
+        let out = run(&mut r, &sine(1000.0, 0.5));
+        assert!(out[FRAME..].iter().all(|&s| s == 0.0)); // the first frame fades out
+        muted.store(false, Relaxed);
+        assert!(run(&mut r, &sine(1000.0, 0.1)).iter().any(|s| s.abs() > 0.01), "unmute didn't come back");
     }
 
     #[test]

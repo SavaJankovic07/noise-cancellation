@@ -1,5 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-mod ptt;
+mod hotkeys;
 mod radio;
 
 use auto_launch::{AutoLaunch, AutoLaunchBuilder};
@@ -36,8 +36,9 @@ struct Settings {
     filter: bool,
     params: Params,
     ptt: bool,
-    ptt_key: ptt::Key,
+    ptt_key: hotkeys::Key,
     vox_squelch: bool,
+    mute_key: hotkeys::Key,
 }
 
 impl Default for Settings {
@@ -52,32 +53,34 @@ impl Default for Settings {
             filter: true,
             params: Params::default(),
             ptt: false,
-            ptt_key: ptt::Key::default(),
+            ptt_key: hotkeys::Key::default(),
             vox_squelch: false,
+            mute_key: hotkeys::Key::new("F9", 0x78), // VK_F9
         }
     }
 }
 
 fn main() -> eframe::Result {
-    let instance = noise_cancellation::instance::claim(APP, "ptt");
-    let held = Arc::new(AtomicBool::new(false));
-    // `radio-voice-changer --ptt` toggles transmit: the fallback where no shortcut portal exists.
+    let instance = noise_cancellation::instance::claim(APP, &["ptt", "toggle-mute"]);
+    let (held, muted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    // `radio-voice-changer --ptt` / `--toggle-mute`: for desktops without a shortcut portal.
     #[cfg(unix)]
     {
-        let held = held.clone();
+        let (held, muted) = (held.clone(), muted.clone());
         std::thread::spawn(move || {
             loop {
-                if instance.cmd_received() {
-                    held.fetch_xor(true, Relaxed);
+                match instance.received() {
+                    Some("ptt") => drop(held.fetch_xor(true, Relaxed)),
+                    Some(_) => drop(muted.fetch_xor(true, Relaxed)),
+                    None => std::thread::sleep(Duration::from_millis(20)),
                 }
-                std::thread::sleep(Duration::from_millis(20));
             }
         });
     }
     #[cfg(windows)]
     drop(instance);
-    let tray = Tray::new();
-    let mut app = App::new(held);
+    let tray = Tray::new(muted.clone());
+    let mut app = App::new(held, muted);
     if std::env::args().any(|a| a == HIDDEN)
         && let Some(tray) = &tray
         && !tray.wait_for_show()
@@ -91,7 +94,7 @@ fn main() -> eframe::Result {
         };
         let window = Window { app: &mut app, tray: tray.as_ref() };
         eframe::run_native("Radio Voice Changer", options, Box::new(|_| Ok(Box::new(window))))?;
-        // The window closed (eframe returns): keep running in the tray until "Show window".
+        // The window closed (eframe returns): keep running in the tray until "Open".
         match &tray {
             Some(tray) if !app.quit && tray.wait_for_show() => continue,
             _ => return Ok(()),
@@ -106,31 +109,43 @@ enum TrayCmd {
     Quit,
 }
 
-/// Right-click menu with "Show window" and "Quit". Closing the window keeps the app here.
+/// Right-click menu with just "Open" and "Quit": everything else is in the window.
+/// Closing the window keeps the app here. The icon turns red while muted.
 struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
     show: MenuItem,
     quit: MenuItem,
+    muted: Arc<AtomicBool>,
+    shown_muted: std::cell::Cell<bool>,
 }
+
+const GREEN: [u8; 3] = [110, 140, 70];
+const RED: [u8; 3] = [220, 50, 50];
 
 impl Tray {
     /// None when the desktop has no tray: closing the window then quits.
-    fn new() -> Option<Self> {
-        let (show, quit) = (MenuItem::new("Show window", true, None), MenuItem::new("Quit", true, None));
+    fn new(muted: Arc<AtomicBool>) -> Option<Self> {
+        let (show, quit) = (MenuItem::new("Open", true, None), MenuItem::new("Quit", true, None));
         let menu = Menu::new();
         menu.append_items(&[&show, &quit]).ok()?;
         let icon = TrayIconBuilder::new()
-            .with_icon(noise_cancellation::tray::dot([110, 140, 70]))
+            .with_icon(noise_cancellation::tray::dot(GREEN))
             .with_tooltip("Radio Voice Changer")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false) // left click shows the window (Windows; Linux never opens the menu on it)
             .build()
             .map_err(|e| eprintln!("no tray icon: {e}"))
             .ok()?;
-        Some(Self { _icon: icon, show, quit })
+        Some(Self { icon, show, quit, muted, shown_muted: false.into() })
     }
 
+    /// Also keeps the icon colour in step with mute, which hotkeys can change anytime.
     fn poll(&self) -> Option<TrayCmd> {
+        let muted = self.muted.load(Relaxed);
+        if self.shown_muted.replace(muted) != muted {
+            let _ = self.icon.set_icon(Some(noise_cancellation::tray::dot(if muted { RED } else { GREEN })));
+            let _ = self.icon.set_tooltip(Some(if muted { "Radio Voice Changer (muted)" } else { "Radio Voice Changer" }));
+        }
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
                 return Some(TrayCmd::Toggle);
@@ -186,7 +201,7 @@ impl eframe::App for Window<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.app.ui(ui);
-        // Polls tray clicks, push-to-talk state for ON AIR, and async audio errors.
+        // Polls tray clicks, push-to-talk/mute state, and async audio errors.
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
 }
@@ -196,7 +211,8 @@ struct App {
     audio: Audio,
     radio: Arc<Mutex<Radio>>,
     held: Arc<AtomicBool>,
-    ptt: ptt::Ptt,
+    muted: Arc<AtomicBool>,
+    keys: hotkeys::Hotkeys,
     devices: Vec<String>,
     device: String,
     status: String,
@@ -213,10 +229,10 @@ struct App {
 }
 
 impl App {
-    fn new(held: Arc<AtomicBool>) -> Self {
+    fn new(held: Arc<AtomicBool>, muted: Arc<AtomicBool>) -> Self {
         let mut s: Settings = config::load(APP);
         s.params = s.params.clamp(); // the file is hand-editable
-        let radio = Arc::new(Mutex::new(Radio::new(held.clone())));
+        let radio = Arc::new(Mutex::new(Radio::new(held.clone(), muted.clone())));
         let r = radio.clone();
         let post = move |f: &mut [f32; FRAME]| {
             if let Ok(mut r) = r.lock() {
@@ -236,7 +252,30 @@ impl App {
             user_presets: load_presets(),
             preset_name: String::new(),
             preset_msg: String::new(),
-            ptt: ptt::Ptt::new(&s.ptt_key, held.clone()),
+            keys: hotkeys::Hotkeys::new(vec![
+                hotkeys::Binding {
+                    key: s.ptt_key.clone(),
+                    id: "ptt",
+                    description: "Radio push-to-talk",
+                    on: Box::new({
+                        let held = held.clone();
+                        move |down| held.store(down, Relaxed)
+                    }),
+                },
+                hotkeys::Binding {
+                    key: s.mute_key.clone(),
+                    id: "mute",
+                    description: "Mute radio mic (toggle)",
+                    on: Box::new({
+                        let muted = muted.clone();
+                        move |down| {
+                            if down {
+                                muted.fetch_xor(true, Relaxed);
+                            }
+                        }
+                    }),
+                },
+            ]),
             devices: audio.input_devices(),
             device: String::new(),
             status: String::new(),
@@ -248,6 +287,7 @@ impl App {
             audio,
             radio,
             held,
+            muted,
         };
         app.restart_capture();
         if let Err(e) = app.audio.set_monitor(app.s.monitor) {
@@ -300,6 +340,11 @@ impl App {
             }
         });
         ui.checkbox(&mut s.monitor, "Hear myself (plays the result on your speakers)");
+        let mut muted = self.muted.load(Relaxed);
+        if ui.checkbox(&mut muted, "Mute (silences the virtual mic)").changed() {
+            self.muted.store(muted, Relaxed);
+        }
+        ui.indent("mute key", |ui| self.keys.ui(ui, 1, &mut s.mute_key));
         if let Some(a) = &self.autolaunch
             && ui.checkbox(&mut self.autostart, "Start with system (opens in the tray)").changed()
         {
@@ -373,7 +418,7 @@ impl App {
         ui.separator();
         ui.heading("Push to talk");
         ui.checkbox(&mut s.ptt, "On (silent unless you hold the key)");
-        ui.add_enabled_ui(s.ptt, |ui| self.ptt.ui(ui, &mut s.ptt_key));
+        ui.add_enabled_ui(s.ptt, |ui| self.keys.ui(ui, 0, &mut s.ptt_key));
         ui.checkbox(&mut s.params.squelch, "Squelch sounds at start and end");
         ui.add_enabled_ui(s.params.squelch, |ui| {
             ui.add(egui::Slider::new(&mut s.params.squelch_db, radio::SQUELCH).suffix(" dB").text("Squelch volume"));
@@ -388,9 +433,10 @@ impl App {
                 self.button = down;
                 self.held.store(down, Relaxed);
             }
-            match !s.ptt || self.held.load(Relaxed) {
-                true => ui.colored_label(egui::Color32::from_rgb(220, 50, 50), "● ON AIR"),
-                false => ui.weak("○ Standby"),
+            match (self.muted.load(Relaxed), !s.ptt || self.held.load(Relaxed)) {
+                (true, _) => ui.colored_label(egui::Color32::from_rgb(230, 140, 30), "● MUTED"),
+                (false, true) => ui.colored_label(egui::Color32::from_rgb(220, 50, 50), "● ON AIR"),
+                (false, false) => ui.weak("○ Standby"),
             };
         });
 
