@@ -1,34 +1,35 @@
-//! The "Noise Cancelled Mic" PipeWire node: an output stream with media.class=Audio/Source,
+//! The virtual mic PipeWire node: an output stream with media.class=Audio/Source,
 //! which apps see as a regular microphone. It disappears when the process exits.
-use crate::audio::{VIRTUAL_MIC, fill};
+use crate::audio::fill;
 use crate::denoise::RATE;
 use pipewire as pw;
 use pw::{properties::properties, spa};
 use ringbuf::HeapCons;
 
-pub fn spawn(cons: HeapCons<f32>) -> Result<(), String> {
+/// `name` is what apps show, e.g. "Noise Cancelled Mic".
+pub fn spawn(cons: HeapCons<f32>, name: &'static str) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if let Err(e) = run(cons, &tx) {
+        if let Err(e) = run(cons, name, &tx) {
             let _ = tx.send(Err(format!("PipeWire: {e}")));
         }
     });
     rx.recv().unwrap_or(Err("PipeWire thread died".into()))
 }
 
-fn run(cons: HeapCons<f32>, ready: &std::sync::mpsc::Sender<Result<(), String>>) -> Result<(), pw::Error> {
+fn run(cons: HeapCons<f32>, name: &str, ready: &std::sync::mpsc::Sender<Result<(), String>>) -> Result<(), pw::Error> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(None)?;
     let stream = pw::stream::StreamBox::new(
         &core,
-        "noise-cancellation",
+        name,
         properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CLASS => "Audio/Source",
-            *pw::keys::NODE_NAME => "noise_cancelled_mic",
-            *pw::keys::NODE_DESCRIPTION => VIRTUAL_MIC,
+            *pw::keys::NODE_NAME => name.to_lowercase().replace(' ', "_"),
+            *pw::keys::NODE_DESCRIPTION => name,
             *pw::keys::AUDIO_CHANNELS => "1",
         },
     )?;

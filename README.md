@@ -4,6 +4,8 @@ A tray app that removes background noise from your microphone (keyboard, fans, d
 
 This is noise *suppression* on your mic, not headphone ANC.
 
+The repo also contains **[radio-voice-changer](#radio-voice-changer)**: the same noise cancellation followed by a radio effect with push-to-talk squelch, made for milsim.
+
 ## Setup
 
 ### Windows 10/11
@@ -41,14 +43,54 @@ Icon colours: 🟢 on, ⚪ off (raw mic), 🔴 muted.
 
 The config lives at `%APPDATA%\noise-cancellation\config.toml` on Windows and `~/.config/noise-cancellation/config.toml` on Linux.
 
+## Radio voice changer
+Makes your mic sound like a military radio and outputs it as a virtual microphone. Noise cancellation runs first, so the radio effect doesn't amplify your keyboard or fan.
+
+### Setup
+- **Windows 10/11:** install [VB-CABLE](https://vb-audio.com/Cable/), run `radio-voice-changer-windows-x86_64.exe` from [Releases](../../releases), and pick **CABLE Output (VB-Audio Virtual Cable)** as your input device in Discord or the game. Quit the noise-cancellation tray app first: there's only one VB-CABLE, and the radio app already includes noise cancellation. A second copy of either app refuses to start.
+- **Linux (PipeWire):** `chmod +x radio-voice-changer-linux-x86_64`, run it, and pick **Radio Mic** as your input device. It can run alongside the tray app.
+
+Closing the window keeps the app running in the tray, so your virtual mic and push-to-talk keep working. Right-click the tray icon for **Show window** and **Quit**.
+
+### Controls
+| Control | What it does |
+|---|---|
+| Microphone | Your real mic |
+| Hear myself | Plays the result on your speakers so you can check your setup |
+| Noise cancellation | Same engines and strength as the tray app. Off passes your raw mic into the radio filter |
+| Radio filter | Off sends your (denoised) voice clean. Push-to-talk still works |
+| Preset | **Ground**: tactical handheld, bright and driven. **Aircraft**: narrow AM airband, clean. **HF**: long range, dull and full of static |
+| Low cut / High cut | The frequency band the radio passes |
+| Distortion | Overdriven transmitter |
+| Lo-fi | Digital sample-rate crunch |
+| Static | Noise level while you're on air (*off* at the left end) |
+| Volume | Output level. The output never clips past full scale |
+| Push to talk | Silent unless you hold the key. Plays a squelch click when you key up and a squelch tail when you release |
+| Hold to talk | On-screen push-to-talk button, for testing |
+
+With push-to-talk on, the virtual mic is silent while you're not transmitting. Set Discord to **Voice Activity** instead of using Discord's own push-to-talk, or the squelch tail gets cut off.
+
+### Push-to-talk key
+- **Windows:** click **Bind…** and press any key or mouse button, side buttons included. The game still receives the key.
+- **Linux Wayland (KDE Plasma 6, GNOME 48+, Hyprland):** the app registers **F8** with your desktop's shortcut portal on first start. Change it in *System Settings → Shortcuts*. For a mouse button on KDE, map the button to that key in *System Settings → Mouse*. The portal requires a launcher entry, so the app writes `~/.local/share/applications/io.github.radio_voice_changer.desktop`. Without a portal, bind `radio-voice-changer --ptt` (toggles transmit) in your desktop's shortcut settings.
+- **Linux X11:** type the key (e.g. `F8`, `CapsLock`, `Ctrl+Shift+T`) and press Enter. Mouse buttons aren't supported.
+
+### Sharing settings with your squad
+**Copy share code** puts your sound settings on the clipboard as a few lines of text. A friend pastes it into the box and clicks **Apply pasted code**. Codes contain only the sound settings, never device names, and every value is capped to its slider range, so a bad code can't blast anyone's ears.
+
+Settings live in `radio-voice-changer/config.toml` next to the tray app's config.
+
 ## Building
 ```sh
 # Linux needs: pipewire (headers), alsa-lib, clang (Arch: pacman -S clang; Debian/Ubuntu: libpipewire-0.3-dev libasound2-dev libclang-dev)
-cargo build --release
-cargo test --release
+cargo build --release --workspace
+cargo test --release --workspace
 ```
-Pushing a `v*` tag builds both binaries in GitHub Actions and attaches them to a release.
+Pushing a `v*` tag builds both apps for both platforms in GitHub Actions and attaches them to a release.
 
 ## Credits
 - [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT/Apache-2.0, including the model weights)
 - [nnnoiseless](https://github.com/jneem/nnnoiseless), a Rust port of Xiph's [RNNoise](https://jmvalin.ca/demo/rnnoise/)
+- [egui/eframe](https://github.com/emilk/egui) (MIT/Apache-2.0) for the radio app's window
+- Squelch sound: ["Radio sign-off squelch"](https://freesound.org/s/524205/) by joviansounds (CC0)
+- The radio presets were tuned against recordings by [timkahn](https://freesound.org/people/timkahn/), [klankbeeld](https://freesound.org/people/klankbeeld/) and [xperseai](https://freesound.org/people/xperseai/) on freesound (CC-BY). The recordings themselves are not included
