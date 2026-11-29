@@ -101,6 +101,8 @@ fn main() -> eframe::Result {
 
 enum TrayCmd {
     Show,
+    /// Left click on the icon: show the window, or send it back to the tray.
+    Toggle,
     Quit,
 }
 
@@ -131,7 +133,7 @@ impl Tray {
     fn poll(&self) -> Option<TrayCmd> {
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
-                return Some(TrayCmd::Show);
+                return Some(TrayCmd::Toggle);
             }
         }
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
@@ -150,7 +152,7 @@ impl Tray {
             #[cfg(windows)]
             noise_cancellation::tray::pump_messages();
             match self.poll() {
-                Some(TrayCmd::Show) => return true,
+                Some(TrayCmd::Show | TrayCmd::Toggle) => return true,
                 Some(TrayCmd::Quit) => return false,
                 None => std::thread::sleep(Duration::from_millis(50)),
             }
@@ -168,6 +170,12 @@ impl eframe::App for Window<'_> {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         match self.tray.and_then(Tray::poll) {
             Some(TrayCmd::Show) => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
+            // Minimized to the taskbar (unknown on Wayland): restore it rather than hide it.
+            Some(TrayCmd::Toggle) if ctx.input(|i| i.viewport().minimized == Some(true)) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Some(TrayCmd::Toggle) => ctx.send_viewport_cmd(egui::ViewportCommand::Close), // back to the tray
             Some(TrayCmd::Quit) => {
                 self.app.quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);

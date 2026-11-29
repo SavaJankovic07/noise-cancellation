@@ -50,7 +50,7 @@ Makes your mic sound like a military radio and outputs it as a virtual microphon
 - **Windows 10/11:** install [VB-CABLE](https://vb-audio.com/Cable/), run `radio-voice-changer-windows-x86_64.exe` from [Releases](../../releases), and pick **CABLE Output (VB-Audio Virtual Cable)** as your input device in Discord or the game. Quit the noise-cancellation tray app first: there's only one VB-CABLE, and the radio app already includes noise cancellation. A second copy of either app refuses to start.
 - **Linux (PipeWire):** `chmod +x radio-voice-changer-linux-x86_64`, run it, and pick **Radio Mic** as your input device. It can run alongside the tray app.
 
-Closing the window keeps the app running in the tray, so your virtual mic and push-to-talk keep working. Click the tray icon to bring the window back, or right-click it for **Show window** and **Quit**.
+Closing the window keeps the app running in the tray, so your virtual mic and push-to-talk keep working. Click the tray icon to open the window or send it back to the tray, or right-click it for **Show window** and **Quit**.
 
 ### Controls
 | Control | What it does |
