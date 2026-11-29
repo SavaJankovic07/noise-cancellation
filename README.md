@@ -94,6 +94,9 @@ cargo test --release --workspace
 ```
 Pushing a `v*` tag builds both apps for both platforms in GitHub Actions and attaches them to a release.
 
+## License
+[GPL-3.0-or-later](LICENSE): you can use, share and modify both apps, and if you share a modified version, you have to share its source under the same license. Bundled third-party code keeps its own (GPL-compatible) license: see Credits.
+
 ## Credits
 - [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT/Apache-2.0, including the model weights)
 - [nnnoiseless](https://github.com/jneem/nnnoiseless), a Rust port of Xiph's [RNNoise](https://jmvalin.ca/demo/rnnoise/)
