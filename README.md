@@ -1,5 +1,7 @@
 # noise-cancellation
 
+> **Disclaimer:** this is a vibecoded project: an AI (Claude) wrote it for me and my friends, and I maintain it solely for us. It's public in case someone else wants it.
+
 **Radio Voice Changer** removes background noise from your microphone (keyboard, fans, dogs, hum) with AI, can optionally make you sound like a military radio for milsim, and gives you the result as a **virtual microphone** to pick in Discord, games, OBS and so on. Turn the radio filter off and it's plain noise cancellation.
 
 It runs on the CPU with no GPU needed: about 5% of one core with DeepFilterNet3, under 1% with RNNoise. This is noise *suppression* on your mic, not headphone ANC.
