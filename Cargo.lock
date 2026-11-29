@@ -3397,6 +3397,7 @@ version = "0.2.0"
 dependencies = [
  "ashpd",
  "async-io",
+ "auto-launch",
  "dirs 7.0.0",
  "eframe",
  "futures-util",

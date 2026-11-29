@@ -2,23 +2,27 @@
 mod ptt;
 mod radio;
 
+use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 use eframe::egui;
 use noise_cancellation::audio::Audio;
 use noise_cancellation::config;
 use noise_cancellation::denoise::{Engine, FRAME, Strength};
 use radio::{PRESETS, Params, Radio};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{TrayIcon, TrayIconBuilder};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const APP: &str = "radio-voice-changer";
 const APP_ID: &str = "io.github.radio_voice_changer";
 const MIC: &str = "Radio Mic";
 const ENGINES: [(Engine, &str); 2] = [(Engine::DeepFilterNet, "DeepFilterNet3 (best)"), (Engine::RNNoise, "RNNoise (light)")];
 const STRENGTHS: [&str; 4] = ["Low", "Medium", "High", "Max"];
+/// Passed by "Start with system": open in the tray instead of showing the window.
+const HIDDEN: &str = "--hidden";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -72,9 +76,15 @@ fn main() -> eframe::Result {
     drop(instance);
     let tray = Tray::new();
     let mut app = App::new(held);
+    if std::env::args().any(|a| a == HIDDEN)
+        && let Some(tray) = &tray
+        && !tray.wait_for_show()
+    {
+        return Ok(());
+    }
     loop {
         let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([460.0, 760.0]).with_app_id(APP_ID),
+            viewport: egui::ViewportBuilder::default().with_inner_size([483.0, 760.0]).with_app_id(APP_ID),
             ..Default::default()
         };
         let window = Window { app: &mut app, tray: tray.as_ref() };
@@ -109,6 +119,7 @@ impl Tray {
             .with_icon(noise_cancellation::tray::dot([110, 140, 70]))
             .with_tooltip("Radio Voice Changer")
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false) // left click shows the window (Windows; Linux never opens the menu on it)
             .build()
             .map_err(|e| eprintln!("no tray icon: {e}"))
             .ok()?;
@@ -116,6 +127,11 @@ impl Tray {
     }
 
     fn poll(&self) -> Option<TrayCmd> {
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+                return Some(TrayCmd::Show);
+            }
+        }
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if &ev.id == self.show.id() {
                 return Some(TrayCmd::Show);
@@ -179,6 +195,11 @@ struct App {
     /// The on-screen "Hold to talk" button is down.
     button: bool,
     quit: bool,
+    autolaunch: Option<AutoLaunch>,
+    autostart: bool,
+    user_presets: Vec<(String, Params)>,
+    preset_name: String,
+    preset_msg: String,
 }
 
 impl App {
@@ -193,7 +214,18 @@ impl App {
             }
         };
         let audio = Audio::new(Arc::default(), MIC, Arc::new(Mutex::new(post)));
+        if let Err(e) = std::fs::create_dir_all(presets_dir()) {
+            eprintln!("can't create {}: {e}", presets_dir().display());
+        }
+        let autolaunch = std::env::current_exe().ok().and_then(|exe| {
+            AutoLaunchBuilder::new().set_app_name(APP).set_app_path(exe.to_str()?).set_args(&[HIDDEN]).build().ok()
+        });
         let mut app = App {
+            autostart: autolaunch.as_ref().is_some_and(|a| a.is_enabled().unwrap_or(false)),
+            autolaunch,
+            user_presets: load_presets(),
+            preset_name: String::new(),
+            preset_msg: String::new(),
             ptt: ptt::Ptt::new(&s.ptt_key, held.clone()),
             devices: audio.input_devices(),
             device: String::new(),
@@ -258,6 +290,14 @@ impl App {
             }
         });
         ui.checkbox(&mut s.monitor, "Hear myself (plays the result on your speakers)");
+        if let Some(a) = &self.autolaunch
+            && ui.checkbox(&mut self.autostart, "Start with system (opens in the tray)").changed()
+        {
+            if let Err(e) = if self.autostart { a.enable() } else { a.disable() } {
+                self.status = format!("Error: autostart: {e}");
+            }
+            self.autostart = a.is_enabled().unwrap_or(false);
+        }
 
         ui.separator();
         ui.heading("Noise cancellation");
@@ -281,12 +321,31 @@ impl App {
         ui.heading("Radio filter");
         ui.checkbox(&mut s.filter, "On");
         ui.add_enabled_ui(s.filter, |ui| {
-            let preset = PRESETS.iter().find(|(_, p)| *p == s.params).map_or("Custom", |(n, _)| n);
+            let builtin = PRESETS.iter().map(|(n, p)| (*n, p));
+            let mut all = builtin.chain(self.user_presets.iter().map(|(n, p)| (n.as_str(), p)));
+            let preset = all.clone().find(|(_, p)| **p == s.params).map_or("Custom", |(n, _)| n);
             egui::ComboBox::from_label("Preset").selected_text(preset).show_ui(ui, |ui| {
-                for (name, p) in PRESETS {
-                    ui.selectable_value(&mut s.params, p, name);
+                for (name, p) in all.by_ref() {
+                    ui.selectable_value(&mut s.params, *p, name);
                 }
             });
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("Preset name").desired_width(140.0));
+                if ui.button("Save preset").clicked() {
+                    self.preset_msg = match save_preset(&self.preset_name, &s.params) {
+                        Ok(name) => format!("Saved \"{name}\"."),
+                        Err(e) => e,
+                    };
+                    self.user_presets = load_presets();
+                }
+                if ui.button("Open presets folder").clicked() {
+                    open_folder(&presets_dir());
+                    self.user_presets = load_presets(); // pick up files added by hand
+                }
+            });
+            if !self.preset_msg.is_empty() {
+                ui.label(&self.preset_msg);
+            }
             let p = &mut s.params;
             ui.add(egui::Slider::new(&mut p.low_cut, radio::LOW_CUT).logarithmic(true).suffix(" Hz").text("Low cut"));
             ui.add(egui::Slider::new(&mut p.high_cut, radio::HIGH_CUT).logarithmic(true).suffix(" Hz").text("High cut"));
@@ -372,5 +431,66 @@ impl App {
             self.sync();
             config::save(APP, &self.s);
         }
+    }
+}
+
+/// Linux: $XDG_DATA_HOME/radio-voice-changer/presets (~/.local/share/...).
+/// Windows: %APPDATA%\radio-voice-changer\presets, next to the config.
+fn presets_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_default().join(APP).join("presets")
+}
+
+/// Each preset is a share-code file, `<name>.toml`, so friends can swap files too.
+fn load_presets() -> Vec<(String, Params)> {
+    let Ok(dir) = std::fs::read_dir(presets_dir()) else { return vec![] };
+    let mut presets: Vec<_> = dir
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension()? != "toml" {
+                return None;
+            }
+            let params = Params::from_share_code(&std::fs::read_to_string(&path).ok()?).ok()?;
+            Some((path.file_stem()?.to_string_lossy().into_owned(), params))
+        })
+        .collect();
+    presets.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    presets
+}
+
+/// Returns the name actually used.
+fn save_preset(name: &str, params: &Params) -> Result<String, String> {
+    let name = safe_file_name(name);
+    if name.is_empty() {
+        return Err("Type a name for the preset first.".into());
+    }
+    let path = presets_dir().join(format!("{name}.toml"));
+    std::fs::create_dir_all(presets_dir())
+        .and_then(|_| std::fs::write(&path, params.share_code()))
+        .map_err(|e| format!("Can't save {}: {e}", path.display()))?;
+    Ok(name)
+}
+
+/// A plain file name: no path separators, characters Windows forbids, or leading dots.
+fn safe_file_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !r#"/\:*?"<>|"#.contains(*c) && !c.is_control()).collect();
+    name.trim().trim_start_matches('.').trim().to_string()
+}
+
+fn open_folder(path: &Path) {
+    let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    if let Err(e) = std::process::Command::new(opener).arg(path).spawn() {
+        eprintln!("can't open {}: {e}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn preset_names_stay_inside_the_folder() {
+        assert_eq!(super::safe_file_name("../../etc/passwd"), "etcpasswd");
+        assert_eq!(super::safe_file_name(" ..hidden "), "hidden");
+        assert_eq!(super::safe_file_name("C:\\Squad <Alpha>?"), "CSquad Alpha");
+        assert_eq!(super::safe_file_name("..."), "");
     }
 }

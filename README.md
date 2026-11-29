@@ -50,16 +50,18 @@ Makes your mic sound like a military radio and outputs it as a virtual microphon
 - **Windows 10/11:** install [VB-CABLE](https://vb-audio.com/Cable/), run `radio-voice-changer-windows-x86_64.exe` from [Releases](../../releases), and pick **CABLE Output (VB-Audio Virtual Cable)** as your input device in Discord or the game. Quit the noise-cancellation tray app first: there's only one VB-CABLE, and the radio app already includes noise cancellation. A second copy of either app refuses to start.
 - **Linux (PipeWire):** `chmod +x radio-voice-changer-linux-x86_64`, run it, and pick **Radio Mic** as your input device. It can run alongside the tray app.
 
-Closing the window keeps the app running in the tray, so your virtual mic and push-to-talk keep working. Right-click the tray icon for **Show window** and **Quit**.
+Closing the window keeps the app running in the tray, so your virtual mic and push-to-talk keep working. Click the tray icon to bring the window back, or right-click it for **Show window** and **Quit**.
 
 ### Controls
 | Control | What it does |
 |---|---|
 | Microphone | Your real mic |
 | Hear myself | Plays the result on your speakers so you can check your setup |
+| Start with system | Launch at login, straight into the tray |
 | Noise cancellation | Same engines and strength as the tray app. Off passes your raw mic into the radio filter |
 | Radio filter | Off sends your (denoised) voice clean. Push-to-talk still works |
-| Preset | **Ground**: tactical handheld, bright and driven. **Aircraft**: narrow AM airband, clean. **HF**: long range, dull and full of static |
+| Preset | **Ground**: tactical handheld, bright and driven. **Aircraft**: narrow AM airband, clean. **HF**: long range, dull and full of static. Your saved presets are listed below these |
+| Save preset | Saves the current sound settings under the name you type |
 | Low cut / High cut | The frequency band the radio passes |
 | Distortion | Overdriven transmitter |
 | Lo-fi | Digital sample-rate crunch |
@@ -77,6 +79,9 @@ With push-to-talk on, the virtual mic is silent while you're not transmitting. S
 
 ### Sharing settings with your squad
 **Copy share code** puts your sound settings on the clipboard as a few lines of text. A friend pastes it into the box and clicks **Apply pasted code**. Codes contain only the sound settings, never device names, and every value is capped to its slider range, so a bad code can't blast anyone's ears.
+
+### Presets folder
+Saved presets are files in `~/.local/share/radio-voice-changer/presets` on Linux (`$XDG_DATA_HOME`) and `%APPDATA%\radio-voice-changer\presets` on Windows. **Open presets folder** takes you there. Each `.toml` file has the same format as a share code, so you can also send a friend the file and they drop it in. Delete a preset by deleting its file.
 
 Settings live in `radio-voice-changer/config.toml` next to the tray app's config.
 

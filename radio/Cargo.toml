@@ -9,6 +9,8 @@ eframe = { version = "0.37", default-features = false, features = ["accesskit", 
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 tray-icon = { version = "0.27", default-features = false } # Linux adds ksni below
+auto-launch = "0.6"
+dirs = "7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.27", default-features = false, features = ["ksni"] } # D-Bus tray, no GTK
@@ -17,7 +19,6 @@ global-hotkey = "0.10" # X11
 ashpd = { version = "0.14", default-features = false, features = ["global_shortcuts", "async-io"] }
 async-io = "2"
 futures-util = "0.3"
-dirs = "7"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
