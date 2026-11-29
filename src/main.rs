@@ -1,26 +1,23 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-mod audio;
-mod config;
-mod denoise;
-#[cfg(target_os = "linux")]
-mod linux_source;
-
-use audio::{Audio, VIRTUAL_MIC};
 use auto_launch::{AutoLaunch, AutoLaunchBuilder};
-use config::Config;
-use denoise::{Engine, Live, Strength};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
-use std::sync::{Arc, atomic::Ordering::Relaxed};
+use noise_cancellation::audio::Audio;
+use noise_cancellation::config::Config;
+use noise_cancellation::denoise::{Engine, FRAME, Live, Strength};
+use noise_cancellation::tray::dot;
+#[cfg(windows)]
+use noise_cancellation::tray::pump_messages;
+use std::sync::{Arc, Mutex, atomic::Ordering::Relaxed};
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{TrayIcon, TrayIconBuilder};
 
 const ENGINES: [(Engine, &str); 2] =
     [(Engine::DeepFilterNet, "DeepFilterNet3 (best quality)"), (Engine::RNNoise, "RNNoise (light, lowest delay)")];
 const STRENGTHS: [&str; 4] = ["Low (keep some background)", "Medium", "High", "Max"];
+const VIRTUAL_MIC: &str = "Noise Cancelled Mic";
 
 fn main() {
-    #[cfg(unix)]
-    let ipc = ipc::setup();
+    let instance = noise_cancellation::instance::claim("noise-cancellation", "toggle-mute");
     let mut app = App::new(Config::load());
     loop {
         #[cfg(windows)]
@@ -35,8 +32,7 @@ fn main() {
                 app.toggle_mute();
             }
         }
-        #[cfg(unix)]
-        while ipc.as_ref().is_some_and(ipc::toggle_requested) {
+        while instance.cmd_received() {
             app.toggle_mute();
         }
         if let Some(e) = app.audio.take_error() {
@@ -73,7 +69,7 @@ struct App {
 
 impl App {
     fn new(cfg: Config) -> Self {
-        let audio = Audio::new(Arc::new(Live::default()));
+        let audio = Audio::new(Arc::new(Live::default()), VIRTUAL_MIC, Arc::new(Mutex::new(|_: &mut [f32; FRAME]| {})));
         let hotkeys = register_hotkey(&cfg.hotkey);
         let check = |text: &str| CheckMenuItem::new(text, true, false, None);
         let mute_label = match hotkeys {
@@ -177,7 +173,7 @@ impl App {
             }
         } else if id == self.config_item.id() {
             self.cfg.save(); // make sure it exists
-            open_in_editor(&config::path());
+            open_in_editor(&Config::path());
         }
         self.cfg.save();
         self.sync();
@@ -193,7 +189,7 @@ impl App {
     fn restart_capture(&mut self) {
         match self.audio.start_capture(self.cfg.input_device.as_deref(), self.cfg.engine) {
             Ok(name) => {
-                self.status = format!("{name} → {VIRTUAL_MIC}");
+                self.status = format!("{name} → {}", self.audio.mic);
                 self.device = name;
             }
             Err(e) => {
@@ -261,18 +257,6 @@ fn register_hotkey(spec: &str) -> Option<GlobalHotKeyManager> {
     Some(manager)
 }
 
-/// A filled circle; the colour shows the state.
-fn dot(rgb: [u8; 3]) -> Icon {
-    const N: u32 = 32;
-    let rgba = (0..N * N)
-        .flat_map(|i| {
-            let (x, y) = ((i % N) as f32 - 15.5, (i / N) as f32 - 15.5);
-            [rgb[0], rgb[1], rgb[2], if x * x + y * y <= 196.0 { 255 } else { 0 }]
-        })
-        .collect();
-    Icon::from_rgba(rgba, N, N).unwrap()
-}
-
 fn open_in_editor(path: &std::path::Path) {
     #[cfg(windows)]
     let cmd = std::process::Command::new("notepad").arg(path).spawn();
@@ -280,60 +264,5 @@ fn open_in_editor(path: &std::path::Path) {
     let cmd = std::process::Command::new("xdg-open").arg(path).spawn();
     if let Err(e) = cmd {
         eprintln!("can't open {}: {e}", path.display());
-    }
-}
-
-#[cfg(windows)]
-fn pump_messages() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    // SAFETY: plain Win32 message loop on this thread; MSG is POD.
-    unsafe {
-        let mut msg: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-}
-
-/// Single instance + `noise-cancellation --toggle-mute` (for Wayland shortcut bindings),
-/// over a Unix datagram socket in $XDG_RUNTIME_DIR.
-#[cfg(unix)]
-mod ipc {
-    use std::os::unix::net::UnixDatagram;
-
-    const TOGGLE: &[u8] = b"toggle-mute";
-
-    /// Exits if this invocation is a client or a second instance; otherwise returns the listening socket.
-    pub fn setup() -> Option<UnixDatagram> {
-        let toggle = std::env::args().any(|a| a == "--toggle-mute");
-        // No /tmp fallback: other users could hijack it.
-        let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
-            if toggle {
-                eprintln!("--toggle-mute needs XDG_RUNTIME_DIR");
-                std::process::exit(1);
-            }
-            return None;
-        };
-        let path = std::path::Path::new(&dir).join("noise-cancellation.sock");
-        let msg = if toggle { TOGGLE } else { b"ping" };
-        if UnixDatagram::unbound().and_then(|c| c.send_to(msg, &path)).is_ok() {
-            if !toggle {
-                eprintln!("noise-cancellation is already running");
-            }
-            std::process::exit(0);
-        }
-        if toggle {
-            eprintln!("noise-cancellation is not running");
-            std::process::exit(1);
-        }
-        let _ = std::fs::remove_file(&path); // stale socket from a crash
-        let sock = UnixDatagram::bind(&path).and_then(|s| s.set_nonblocking(true).map(|_| s));
-        sock.map_err(|e| eprintln!("IPC disabled: {e}")).ok()
-    }
-
-    pub fn toggle_requested(sock: &UnixDatagram) -> bool {
-        let mut buf = [0u8; 16];
-        matches!(sock.recv(&mut buf), Ok(n) if &buf[..n] == TOGGLE)
     }
 }

@@ -3,11 +3,6 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::*};
 use std::sync::{Arc, Mutex};
 
-/// What apps should pick as their microphone; also hidden from our input list (feedback loop).
-#[cfg(target_os = "linux")]
-pub const VIRTUAL_MIC: &str = "Noise Cancelled Mic";
-#[cfg(windows)]
-pub const VIRTUAL_MIC: &str = "CABLE Output";
 #[cfg(windows)]
 const CABLE_PLAYBACK: &str = "CABLE Input";
 
@@ -18,10 +13,15 @@ const TARGET: usize = 960; // 20 ms
 
 type Prod = Arc<Mutex<Option<HeapProd<f32>>>>;
 type ErrSlot = Arc<Mutex<Option<String>>>;
+/// Extra effect run on each denoised frame, before the virtual mic and the monitor.
+pub type Post = Arc<Mutex<dyn FnMut(&mut [f32; FRAME]) + Send>>;
 
 pub struct Audio {
     host: cpal::Host,
     pub live: Arc<Live>,
+    /// What apps should pick as their microphone; also hidden from our input list (feedback loop).
+    pub mic: &'static str,
+    post: Post,
     /// Feeds the virtual mic; lives for the whole app so apps never lose the device.
     out: Prod,
     mon: Prod,
@@ -35,12 +35,13 @@ pub struct Audio {
 }
 
 impl Audio {
-    pub fn new(live: Arc<Live>) -> Self {
+    /// `mic` names the virtual mic on Linux. Windows always uses VB-CABLE.
+    pub fn new(live: Arc<Live>, mic: &'static str, post: Post) -> Self {
         let (prod, cons) = HeapRb::<f32>::new(RING).split();
         let error = ErrSlot::default();
         let host = cpal::default_host();
         #[cfg(target_os = "linux")]
-        let res = crate::linux_source::spawn(cons);
+        let res = crate::linux_source::spawn(cons, mic);
         #[cfg(windows)]
         let (res, _output) = match open_cable(&host, cons, &error) {
             Ok(s) => (Ok(()), Some(s)),
@@ -50,6 +51,8 @@ impl Audio {
             output_error: res.err(),
             host,
             live,
+            mic: if cfg!(windows) { "CABLE Output" } else { mic }, // VB-CABLE's recording side
+            post,
             out: Arc::new(Mutex::new(Some(prod))),
             mon: Prod::default(),
             error,
@@ -76,7 +79,7 @@ impl Audio {
         devs.filter(|d| !d.supports_output()) // PipeWire lists sinks as duplex; keep real sources
             .filter(|d| {
                 let n = name(d);
-                !n.contains(VIRTUAL_MIC) && n != "default_input"
+                !n.contains(self.mic) && n != "default_input"
             })
             .collect()
     }
@@ -101,7 +104,7 @@ impl Audio {
         let ch = cfg.channels() as usize;
         let mut resampler = Resampler::new(cfg.sample_rate());
         let (tx, rx) = std::sync::mpsc::sync_channel::<[f32; FRAME]>(64);
-        spawn_denoiser(engine, rx, self.live.clone(), self.out.clone(), self.mon.clone())?;
+        spawn_denoiser(engine, rx, self.live.clone(), self.post.clone(), self.out.clone(), self.mon.clone())?;
         let (mut frame, mut n) = ([0f32; FRAME], 0);
         let config = cpal::StreamConfig {
             channels: cfg.channels(),
@@ -152,6 +155,7 @@ fn spawn_denoiser(
     engine: Engine,
     rx: std::sync::mpsc::Receiver<[f32; FRAME]>,
     live: Arc<Live>,
+    post: Post,
     out: Prod,
     mon: Prod,
 ) -> Result<(), String> {
@@ -164,6 +168,9 @@ fn spawn_denoiser(
         let _ = ready_tx.send(Ok(()));
         while let Ok(mut frame) = rx.recv() {
             den.process(&mut frame, &live);
+            if let Ok(mut post) = post.lock() {
+                (*post)(&mut frame);
+            }
             push(&out, &frame);
             push(&mon, &frame);
         }
