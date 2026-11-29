@@ -1,46 +1,45 @@
-//! One instance per app. On Unix the lock is a datagram socket in $XDG_RUNTIME_DIR that also
-//! carries a command from `app --<cmd>` (e.g. a Wayland shortcut binding) to the running instance.
-//! On Windows both apps share one named mutex: they'd both write to the single VB-CABLE.
+//! One instance at a time. On Unix the lock is a datagram socket in $XDG_RUNTIME_DIR that also
+//! carries commands from `app --<cmd>` (e.g. a desktop shortcut binding) to the running instance.
+//! On Windows it's a named mutex: two instances would both write to the single VB-CABLE.
 
 pub struct Instance {
     #[cfg(unix)]
     sock: Option<std::os::unix::net::UnixDatagram>,
     #[cfg(unix)]
-    cmd: &'static str,
+    cmds: &'static [&'static str],
 }
 
 /// Exits if this process is a `--<cmd>` client or a second instance.
 #[cfg(unix)]
-pub fn claim(app: &str, cmd: &'static str) -> Instance {
+pub fn claim(app: &str, cmds: &'static [&'static str]) -> Instance {
     use std::os::unix::net::UnixDatagram;
-    let send = std::env::args().any(|a| a.strip_prefix("--") == Some(cmd));
+    let send = std::env::args().find_map(|a| cmds.iter().find(|c| a.strip_prefix("--") == Some(c)).copied());
     // No /tmp fallback: other users could hijack it.
     let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
-        if send {
+        if let Some(cmd) = send {
             eprintln!("--{cmd} needs XDG_RUNTIME_DIR");
             std::process::exit(1);
         }
-        return Instance { sock: None, cmd };
+        return Instance { sock: None, cmds };
     };
     let path = std::path::Path::new(&dir).join(format!("{app}.sock"));
-    let msg = if send { cmd } else { "ping" };
-    if UnixDatagram::unbound().and_then(|c| c.send_to(msg.as_bytes(), &path)).is_ok() {
-        if !send {
+    if UnixDatagram::unbound().and_then(|c| c.send_to(send.unwrap_or("ping").as_bytes(), &path)).is_ok() {
+        if send.is_none() {
             eprintln!("{app} is already running");
         }
         std::process::exit(0);
     }
-    if send {
+    if send.is_some() {
         eprintln!("{app} is not running");
         std::process::exit(1);
     }
     let _ = std::fs::remove_file(&path); // stale socket from a crash
     let sock = UnixDatagram::bind(&path).and_then(|s| s.set_nonblocking(true).map(|_| s));
-    Instance { sock: sock.map_err(|e| eprintln!("IPC disabled: {e}")).ok(), cmd }
+    Instance { sock: sock.map_err(|e| eprintln!("IPC disabled: {e}")).ok(), cmds }
 }
 
 #[cfg(windows)]
-pub fn claim(_app: &str, _cmd: &'static str) -> Instance {
+pub fn claim(app: &str, _cmds: &'static [&'static str]) -> Instance {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MessageBoxW};
@@ -49,9 +48,8 @@ pub fn claim(_app: &str, _cmd: &'static str) -> Instance {
     unsafe {
         CreateMutexW(std::ptr::null(), 0, wide("Local\\noise-cancellation-vbcable").as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let text = "noise-cancellation or radio-voice-changer is already running.\n\
-                        Only one can use VB-CABLE at a time, so quit the other one first.";
-            MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Already running").as_ptr(), MB_ICONWARNING);
+            let text = format!("{app} is already running: click its icon in the tray.");
+            MessageBoxW(std::ptr::null_mut(), wide(&text).as_ptr(), wide("Already running").as_ptr(), MB_ICONWARNING);
             std::process::exit(0);
         }
     }
@@ -59,13 +57,14 @@ pub fn claim(_app: &str, _cmd: &'static str) -> Instance {
 }
 
 impl Instance {
-    /// True once per `app --<cmd>` received since the last call (Unix only).
-    pub fn cmd_received(&self) -> bool {
+    /// The next `app --<cmd>` received, if any (Unix only).
+    pub fn received(&self) -> Option<&'static str> {
         #[cfg(unix)]
         if let Some(sock) = &self.sock {
             let mut buf = [0u8; 32];
-            return matches!(sock.recv(&mut buf), Ok(n) if &buf[..n] == self.cmd.as_bytes());
+            let n = sock.recv(&mut buf).ok()?;
+            return self.cmds.iter().find(|c| c.as_bytes() == &buf[..n]).copied();
         }
-        false
+        None
     }
 }

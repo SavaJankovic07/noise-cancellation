@@ -27,10 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --workspace
       - run: cargo build --release --workspace
-      - run: |
-          for bin in noise-cancellation radio-voice-changer; do
-            mv "target/release/$bin${{ matrix.ext }}" "$bin-${{ matrix.suffix }}${{ matrix.ext }}"
-          done
+      - run: mv "target/release/radio-voice-changer${{ matrix.ext }}" "radio-voice-changer-${{ matrix.suffix }}${{ matrix.ext }}"
         shell: bash
       - uses: actions/upload-artifact@v7
         with:
@@ -47,6 +44,6 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" noise-cancellation-* radio-voice-changer-* --repo "$GITHUB_REPOSITORY" --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" radio-voice-changer-* --repo "$GITHUB_REPOSITORY" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
