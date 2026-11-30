@@ -31,10 +31,11 @@ jobs:
       - if: runner.os == 'Windows'
         name: Build the MSI installer
         shell: pwsh
+        # Quote -d arguments: PowerShell splits an unquoted "-x=a.b" at the dot.
         run: |
           $version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'radio-voice-changer').version
           $wix = if ($env:WIX) { Join-Path $env:WIX 'bin' } else { "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin" }
-          & "$wix\candle.exe" -nologo -arch x64 -ext WixUtilExtension "-dVersion=$version" -dExe=target\release\radio-voice-changer.exe -dIcon=radio\assets\icon.ico packaging\windows\radio-voice-changer.wxs -out target\wix\
+          & "$wix\candle.exe" -nologo -arch x64 -ext WixUtilExtension "-dVersion=$version" "-dExe=target\release\radio-voice-changer.exe" "-dIcon=radio\assets\icon.ico" packaging\windows\radio-voice-changer.wxs -out target\wix\
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$wix\light.exe" -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:en-us target\wix\radio-voice-changer.wixobj -out radio-voice-changer-${{ matrix.suffix }}.msi
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
