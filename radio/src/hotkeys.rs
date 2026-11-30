@@ -310,19 +310,35 @@ mod linux {
     }
 
     /// The portal only serves apps with an ID, and the ID needs a matching .desktop file.
-    /// This also puts the app in the launcher menu.
+    /// This also puts the app in the launcher menu, with its icon: Wayland shows the window
+    /// with the entry's icon. An entry from install.sh wins, so it's left alone.
     fn install_desktop_file() -> std::io::Result<()> {
-        let exe = std::env::current_exe()?;
-        let dir = dirs::data_dir().ok_or(std::io::ErrorKind::NotFound)?.join("applications");
-        let path = dir.join(format!("{}.desktop", crate::APP_ID));
+        let name = format!("{}.desktop", crate::APP_ID);
+        let user = dirs::data_dir().ok_or(std::io::ErrorKind::NotFound)?;
+        let system = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        let dirs = std::iter::once(user.clone()).chain(system.split(':').filter(|d| !d.is_empty()).map(Into::into));
+        let installed = |d: std::path::PathBuf| {
+            std::fs::read_to_string(d.join("applications").join(&name)).is_ok_and(|e| e.contains(crate::INSTALLED))
+        };
+        if dirs.into_iter().any(installed) {
+            return Ok(());
+        }
+        let icon = user.join("icons/hicolor/256x256/apps").join(format!("{}.png", crate::APP_ID));
+        write_if_changed(&icon, crate::ICON_PNG)?;
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=Radio Voice Changer\nComment=Radio voice effect for your microphone\n\
-             Exec=\"{}\"\nIcon=audio-input-microphone\nCategories=AudioVideo;Audio;\nTerminal=false\n",
-            exe.display()
+            "[Desktop Entry]\nType=Application\nName=Radio Voice Changer\nComment={}\nExec=\"{}\"\nIcon={}\n\
+             Categories=AudioVideo;Audio;\nTerminal=false\n",
+            crate::COMMENT,
+            std::env::current_exe()?.display(),
+            crate::APP_ID,
         );
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(&entry) {
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(&path, entry)?;
+        write_if_changed(&user.join("applications").join(&name), entry.as_bytes())
+    }
+
+    fn write_if_changed(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+        if std::fs::read(path).ok().as_deref() != Some(data) {
+            std::fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::NotFound)?)?;
+            std::fs::write(path, data)?;
         }
         Ok(())
     }

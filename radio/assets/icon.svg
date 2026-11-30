@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#6e8c46"/>
+  <g id="waves" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round">
+    <path d="M 180.6 30.8 A 30 30 0 0 1 180.6 65.2 M 131.4 65.2 A 30 30 0 0 1 131.4 30.8"/>
+    <path d="M 198.6 18.2 A 52 52 0 0 1 198.6 77.8 M 113.4 77.8 A 52 52 0 0 1 113.4 18.2"/>
+  </g>
+  <rect x="146" y="30" width="20" height="74" rx="10" fill="#fff"/>
+  <rect x="74" y="88" width="108" height="144" rx="24" fill="#fff"/>
+  <rect x="96" y="112" width="64" height="12" rx="6" fill="#6e8c46"/>
+  <rect x="96" y="134" width="64" height="12" rx="6" fill="#6e8c46"/>
+  <rect x="96" y="156" width="64" height="12" rx="6" fill="#6e8c46"/>
+  <circle cx="128" cy="202" r="13" fill="#6e8c46"/>
+</svg>

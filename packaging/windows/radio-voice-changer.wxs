@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Windows installer (MSI) for Radio Voice Changer, for WiX Toolset 3 (preinstalled on GitHub's
+  Windows runners). CI builds it after `cargo build`; by hand, from the repo root:
+
+    candle -nologo -arch x64 -ext WixUtilExtension -dVersion=0.4.0 -dExe=target\release\radio-voice-changer.exe
+           -dIcon=radio\assets\icon.ico packaging\windows\radio-voice-changer.wxs -out target\wix\
+    light -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:en-us target\wix\radio-voice-changer.wixobj
+          -out radio-voice-changer-windows-x86_64.msi
+
+  Installs for all users into Program Files with a Start menu shortcut. A newer MSI replaces an
+  older one in place. Settings in %APPDATA%\radio-voice-changer survive uninstalling.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- Never change the UpgradeCode: it's how a new version finds the old one to replace. -->
+  <Product Id="*" Name="Radio Voice Changer" Language="1033" Version="$(var.Version)"
+           Manufacturer="Radio Voice Changer" UpgradeCode="62F79CC4-6D0D-4F01-AED7-3F80E8F92BB6">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             Description="Radio Voice Changer $(var.Version)"
+             Comments="AI noise cancellation and a radio voice effect for your microphone" />
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Radio Voice Changer is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/SavaJankovic07/noise-cancellation" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Radio Voice Changer" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="App" Guid="*">
+        <File Id="AppExe" Name="radio-voice-changer.exe" Source="$(var.Exe)" KeyPath="yes">
+          <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Radio Voice Changer"
+                    Description="AI noise cancellation and a radio voice effect for your microphone"
+                    WorkingDirectory="INSTALLFOLDER" Icon="AppIcon.ico" Advertise="yes" />
+        </File>
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="Main" Title="Radio Voice Changer" Level="1">
+      <ComponentRef Id="App" />
+    </Feature>
+
+    <!-- Welcome, folder, install, done. GPL software needs no license agreement page. -->
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <UI>
+      <UIRef Id="WixUI_InstallDir" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2">1</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2">1</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApp">
+        WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed
+      </Publish>
+    </UI>
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+              Value="The virtual microphone needs VB-CABLE (vb-audio.com/Cable). In Discord or your game, pick CABLE Output as the input device." />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start Radio Voice Changer" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+
+    <!-- "Start Radio Voice Changer" on the last page: runs it as the user, not elevated. -->
+    <Property Id="WixShellExecTarget" Value="[#AppExe]" />
+    <CustomAction Id="LaunchApp" BinaryKey="WixCA" DllEntry="WixShellExec" Impersonate="yes" />
+  </Product>
+</Wix>

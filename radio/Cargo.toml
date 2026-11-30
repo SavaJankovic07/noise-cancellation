@@ -13,6 +13,9 @@ tray-icon = { version = "0.27", default-features = false } # Linux adds ksni bel
 auto-launch = "0.6"
 dirs = "7"
 
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false } # Windows .exe icon; does nothing elsewhere
+
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.27", default-features = false, features = ["ksni"] } # D-Bus tray, no GTK
 global-hotkey = "0.10" # X11

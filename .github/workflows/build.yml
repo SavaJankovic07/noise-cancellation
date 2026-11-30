@@ -27,12 +27,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --workspace
       - run: cargo build --release --workspace
+      # WiX Toolset 3 comes preinstalled on GitHub's Windows runners.
+      - if: runner.os == 'Windows'
+        name: Build the MSI installer
+        shell: pwsh
+        run: |
+          $version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'radio-voice-changer').version
+          $wix = if ($env:WIX) { Join-Path $env:WIX 'bin' } else { "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin" }
+          & "$wix\candle.exe" -nologo -arch x64 -ext WixUtilExtension "-dVersion=$version" -dExe=target\release\radio-voice-changer.exe -dIcon=radio\assets\icon.ico packaging\windows\radio-voice-changer.wxs -out target\wix\
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$wix\light.exe" -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:en-us target\wix\radio-voice-changer.wixobj -out radio-voice-changer-${{ matrix.suffix }}.msi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - run: mv "target/release/radio-voice-changer${{ matrix.ext }}" "radio-voice-changer-${{ matrix.suffix }}${{ matrix.ext }}"
         shell: bash
       - uses: actions/upload-artifact@v7
         with:
           name: binaries-${{ matrix.suffix }}
-          path: "*-${{ matrix.suffix }}${{ matrix.ext }}"
+          path: |
+            *-${{ matrix.suffix }}${{ matrix.ext }}
+            *-${{ matrix.suffix }}.msi
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

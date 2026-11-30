@@ -20,6 +20,12 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 const APP: &str = "radio-voice-changer";
 const APP_ID: &str = "io.github.radio_voice_changer";
 const MIC: &str = "Radio Mic";
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+/// Launcher entries from install.sh carry this line; the app then leaves them alone.
+#[cfg_attr(windows, allow(dead_code))]
+const INSTALLED: &str = "X-RadioVoiceChanger-Installed=true";
+#[cfg_attr(windows, allow(dead_code))]
+const COMMENT: &str = "AI noise cancellation and a radio voice effect for your microphone";
 const ENGINES: [(Engine, &str); 2] = [(Engine::DeepFilterNet, "DeepFilterNet3 (best)"), (Engine::RNNoise, "RNNoise (light)")];
 const STRENGTHS: [&str; 4] = ["Low", "Medium", "High", "Max"];
 /// Voice gate threshold, % speech score. 100 would never open.
@@ -96,13 +102,28 @@ fn main() -> eframe::Result {
     {
         return Ok(());
     }
+    let icon = Arc::new(eframe::icon_data::from_png_bytes(ICON_PNG).expect("valid icon"));
     loop {
         let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([483.0, 760.0]).with_app_id(APP_ID),
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([483.0, 760.0])
+                .with_app_id(APP_ID)
+                .with_icon(icon.clone()),
             ..Default::default()
         };
         let window = Window { app: &mut app, tray: tray.as_ref() };
-        eframe::run_native("Radio Voice Changer", options, Box::new(|_| Ok(Box::new(window))))?;
+        let setup = |cc: &eframe::CreationContext| {
+            // The default text font lacks → and ●; the bundled monospace font has them.
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().push("Hack".into());
+            cc.egui_ctx.set_fonts(fonts);
+            Ok(Box::new(window) as Box<dyn eframe::App + '_>)
+        };
+        eframe::run_native("Radio Voice Changer", options, Box::new(setup))?;
+        // Closed while holding "Hold to talk": the release never arrives, so don't stay on air.
+        if std::mem::take(&mut app.button) {
+            app.held.store(false, Relaxed);
+        }
         // The window closed (eframe returns): keep running in the tray until "Open".
         match &tray {
             Some(tray) if !app.quit && tray.wait_for_show() => continue,
@@ -258,8 +279,13 @@ impl App {
         let autolaunch = std::env::current_exe().ok().and_then(|exe| {
             AutoLaunchBuilder::new().set_app_name(APP).set_app_path(exe.to_str()?).set_args(&[HIDDEN]).build().ok()
         });
+        let autostart = autolaunch.as_ref().is_some_and(|a| a.is_enabled().unwrap_or(false));
+        // Point "Start with system" at this copy, e.g. after switching from a download to an install.
+        if autostart && let Some(Err(e)) = autolaunch.as_ref().map(AutoLaunch::enable) {
+            eprintln!("can't update autostart: {e}");
+        }
         let mut app = App {
-            autostart: autolaunch.as_ref().is_some_and(|a| a.is_enabled().unwrap_or(false)),
+            autostart,
             autolaunch,
             user_presets: load_presets(),
             preset_name: String::new(),
@@ -376,7 +402,10 @@ impl App {
         ui.indent("mute key", |ui| self.keys.ui(ui, 1, &mut s.mute_key));
         self.keys.hint(ui);
         ui.horizontal(|ui| {
-            let down = ui.add_enabled(s.ptt, egui::Button::new("Hold to talk")).is_pointer_button_down_on();
+            // Drag sense keeps the press alive: a click-only button stops counting as held after
+            // egui's 0.8 s click window, or once the mouse moves 6 px.
+            let button = egui::Button::new("Hold to talk").sense(egui::Sense::click_and_drag());
+            let down = ui.add_enabled(s.ptt, button).is_pointer_button_down_on();
             if down != self.button {
                 self.button = down;
                 self.held.store(down, Relaxed);
