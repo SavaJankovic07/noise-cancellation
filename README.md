@@ -40,6 +40,7 @@ Closing the window keeps the app running, so your virtual mic, push-to-talk and 
 | Engine | **DeepFilterNet3**: best quality, about 40 ms delay. **RNNoise**: lighter, about 10 ms delay, weaker on sudden noises like typing |
 | Strength | Low/Medium/High/Max = 12/24/40/unlimited dB of noise removal. Lower settings sound more natural |
 | Voice gate | Fully silent between words |
+| Gate threshold | The bar shows how sure the AI is that you're talking, and the gate opens while it's past the marker. Drag the marker right if noise gets through, left if words get cut |
 | Radio filter | Off sends your (denoised) voice clean: no radio sound, squelch or static. Push-to-talk still works |
 | Preset | **Ground**: tactical handheld, bright and driven. **Aircraft**: narrow AM airband, clean. **HF**: long range, dull and full of static. Your saved presets are listed below these |
 | Save preset | Saves the current sound settings under the name you type |
@@ -49,6 +50,7 @@ Closing the window keeps the app running, so your virtual mic, push-to-talk and 
 | Static | Noise level while you're on air (*off* at the left end) |
 | Squelch sounds | A squelch click when you key up and a squelch tail when you release |
 | Squelch without push-to-talk | With push-to-talk off, plays the squelch when you start talking and 300 ms after you stop |
+| Voice detection | With push-to-talk off, static and squelch follow your voice: you count as talking while the level bar is past the marker (default -50 dB). Drag it right if breathing or background noise sets them off |
 
 With push-to-talk on, the virtual mic is silent while you're not transmitting. Set Discord to **Voice Activity** instead of using Discord's own push-to-talk: the app's key already decides when you're heard, and with the radio filter on, Discord's push-to-talk would cut off the squelch tail.
 
@@ -66,7 +68,7 @@ Saved presets are files in `~/.local/share/radio-voice-changer/presets` on Linux
 Settings live in `~/.config/radio-voice-changer/config.toml` on Linux and `%APPDATA%\radio-voice-changer\config.toml` on Windows.
 
 ## Upgrading from 0.3
-Push to talk moved up next to Mute, since it isn't radio-only. Squelch sounds now play only with the radio filter on: with it off, push-to-talk just switches your denoised mic on and off. Volume moved to the top and still applies with the filter off. Your settings carry over.
+Push to talk moved up next to Mute, since it isn't radio-only. Squelch sounds now play only with the radio filter on: with it off, push-to-talk just switches your denoised mic on and off. Volume moved to the top and still applies with the filter off. New: adjustable thresholds with live meters for the voice gate and for voice detection without push-to-talk. Both start at the old fixed values, aren't part of share codes (they depend on your mic), and your other settings carry over.
 
 ## Upgrading from 0.2 or older
 Versions up to 0.2 shipped a separate tray-only `noise-cancellation` app. It's gone: this app does the same with the radio filter off. If you had *Start with system* on in the old app, untick it there before deleting it. Settings don't carry over.

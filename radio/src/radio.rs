@@ -12,6 +12,9 @@ pub const UNIT: RangeInclusive<f32> = 0.0..=1.0;
 pub const STATIC: RangeInclusive<f32> = -60.0..=-10.0;
 pub const VOLUME: RangeInclusive<f32> = -20.0..=12.0;
 pub const SQUELCH: RangeInclusive<f32> = -30.0..=0.0;
+/// Open-mic voice detection threshold, dBFS RMS per 10 ms frame.
+pub const TALK: RangeInclusive<f32> = -70.0..=-20.0;
+pub const TALK_DB: f32 = -50.0;
 
 /// The sound settings, which is also what a share code contains.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -77,8 +80,9 @@ const CLIP_LEN: usize = CLIP.len() / 2;
 /// Key-up plays just the start of the clip, faded out.
 const KEY_UP: usize = RATE as usize / 20;
 /// Open mic: static (and optionally squelch) follows your voice, so voice activity can still close.
-const TALK_LEVEL: f32 = 1e-5; // frame power, about -50 dBFS
 const TALK_HOLD: u32 = 30; // 300 ms
+/// The level meter's peak falls this many dB per frame (50 dB/s).
+const METER_FALL_DB: f32 = 0.5;
 
 fn db(x: f32) -> f32 {
     10f32.powf(x / 20.0)
@@ -95,6 +99,10 @@ pub struct Radio {
     pub ptt: bool,
     /// Without PTT: play the squelch when you start and stop talking.
     pub vox_squelch: bool,
+    /// Without PTT: a frame this loud (dBFS) counts as talking.
+    pub talk_db: f32,
+    /// Out, for a meter: the recent peak frame level, dBFS.
+    pub level_db: f32,
     held: Arc<AtomicBool>,
     /// Silences everything, squelch and static included.
     muted: Arc<AtomicBool>,
@@ -124,6 +132,8 @@ impl Radio {
             ptt: false,
             held,
             vox_squelch: false,
+            talk_db: TALK_DB,
+            level_db: -100.0,
             was_on: false,
             voice: Default::default(),
             hiss: Default::default(),
@@ -147,7 +157,9 @@ impl Radio {
         }
         let key = self.held.load(Relaxed);
         let power = frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32;
-        self.talk = if power > TALK_LEVEL { TALK_HOLD } else { self.talk.saturating_sub(1) };
+        let level = 10.0 * power.max(1e-10).log10();
+        self.level_db = level.max(self.level_db - METER_FALL_DB);
+        self.talk = if level > self.talk_db { TALK_HOLD } else { self.talk.saturating_sub(1) };
         let on = if self.ptt { key } else { self.talk > 0 };
         // Squelch is part of the radio sound: with the filter off, push-to-talk just gates the mic.
         if p.squelch && self.filter && (self.ptt || self.vox_squelch) && on != self.was_on {
@@ -336,6 +348,22 @@ mod tests {
         let tail = ms(500 + 300 + 10)..ms(500 + 300 + 200);
         assert!(tail.clone().any(|i| vox[i].abs() > 0.01), "no release squelch");
         assert!(plain[tail].iter().all(|s| s.abs() < 1e-3), "open mic without vox should be quiet here");
+    }
+
+    #[test]
+    fn talk_threshold_is_adjustable() {
+        let input = [vec![0.0; RATE as usize / 5], sine(1000.0, 0.3), vec![0.0; RATE as usize]].concat();
+        let render = |vox, talk_db| {
+            let (mut r, _) = radio(clean(), false);
+            (r.vox_squelch, r.talk_db) = (vox, talk_db);
+            let out = run(&mut r, &input[..RATE as usize / 2]); // up to the end of the tone
+            let level = r.level_db;
+            (out.into_iter().chain(run(&mut r, &input[RATE as usize / 2..])).collect::<Vec<_>>(), level)
+        };
+        let (plain, level) = render(false, TALK_DB);
+        assert!((level + 23.0).abs() < 1.0, "a 0.1 sine is -23 dBFS, meter says {level}");
+        assert_ne!(render(true, -30.0).0, plain, "a -23 dBFS voice should trip a -30 dB threshold");
+        assert_eq!(render(true, -20.0).0, plain, "a -23 dBFS voice shouldn't trip a -20 dB threshold");
     }
 
     #[test]

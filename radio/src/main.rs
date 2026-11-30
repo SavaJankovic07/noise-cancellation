@@ -6,9 +6,10 @@ use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 use eframe::egui;
 use noise_cancellation::audio::Audio;
 use noise_cancellation::config;
-use noise_cancellation::denoise::{Engine, FRAME, Strength};
+use noise_cancellation::denoise::{Engine, FRAME, GATE_THRESHOLD, Strength};
 use radio::{PRESETS, Params, Radio};
 use serde::{Deserialize, Serialize};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,8 @@ const APP_ID: &str = "io.github.radio_voice_changer";
 const MIC: &str = "Radio Mic";
 const ENGINES: [(Engine, &str); 2] = [(Engine::DeepFilterNet, "DeepFilterNet3 (best)"), (Engine::RNNoise, "RNNoise (light)")];
 const STRENGTHS: [&str; 4] = ["Low", "Medium", "High", "Max"];
+/// Voice gate threshold, % speech score. 100 would never open.
+const GATE: RangeInclusive<f32> = 5.0..=95.0;
 /// Passed by "Start with system": open in the tray instead of showing the window.
 const HIDDEN: &str = "--hidden";
 
@@ -33,11 +36,15 @@ struct Settings {
     engine: Engine,
     strength: Strength,
     voice_gate: bool,
+    /// % speech score; mic-dependent, so not in share codes.
+    gate_threshold: f32,
     filter: bool,
     params: Params,
     ptt: bool,
     ptt_key: hotkeys::Key,
     vox_squelch: bool,
+    /// Open-mic voice detection, dBFS; mic-dependent, so not in share codes.
+    talk_db: f32,
     mute_key: hotkeys::Key,
 }
 
@@ -50,11 +57,13 @@ impl Default for Settings {
             engine: Engine::default(),
             strength: Strength::default(),
             voice_gate: false,
+            gate_threshold: GATE_THRESHOLD as f32,
             filter: true,
             params: Params::default(),
             ptt: false,
             ptt_key: hotkeys::Key::default(),
             vox_squelch: false,
+            talk_db: radio::TALK_DB,
             mute_key: hotkeys::Key::new("F9", 0x78), // VK_F9
         }
     }
@@ -201,8 +210,8 @@ impl eframe::App for Window<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.app.ui(ui);
-        // Polls tray clicks, push-to-talk/mute state, and async audio errors.
-        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        // Polls tray clicks, push-to-talk/mute state, and async audio errors; animates the meters.
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
     }
 }
 
@@ -231,7 +240,10 @@ struct App {
 impl App {
     fn new(held: Arc<AtomicBool>, muted: Arc<AtomicBool>) -> Self {
         let mut s: Settings = config::load(APP);
-        s.params = s.params.clamp(); // the file is hand-editable
+        // The file is hand-editable.
+        s.params = s.params.clamp();
+        s.gate_threshold = clamp(s.gate_threshold, GATE, GATE_THRESHOLD as f32);
+        s.talk_db = clamp(s.talk_db, radio::TALK, radio::TALK_DB);
         let radio = Arc::new(Mutex::new(Radio::new(held.clone(), muted.clone())));
         let r = radio.clone();
         let post = move |f: &mut [f32; FRAME]| {
@@ -317,8 +329,9 @@ impl App {
         live.enabled.store(s.noise_cancellation, Relaxed);
         live.gate.store(s.voice_gate, Relaxed);
         live.strength.store(s.strength as u8, Relaxed);
+        live.gate_threshold.store(s.gate_threshold.round() as u8, Relaxed);
         let mut r = self.radio.lock().unwrap();
-        (r.params, r.filter, r.ptt, r.vox_squelch) = (s.params, s.filter, s.ptt, s.vox_squelch);
+        (r.params, r.filter, r.ptt, r.vox_squelch, r.talk_db) = (s.params, s.filter, s.ptt, s.vox_squelch, s.talk_db);
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -391,6 +404,16 @@ impl App {
                 }
             });
             ui.checkbox(&mut s.voice_gate, "Voice gate (silence between words)");
+            ui.add_enabled_ui(s.voice_gate, |ui| {
+                let speech = self.audio.live.speech.load(Relaxed) as f32;
+                ui.horizontal(|ui| {
+                    threshold(ui, &mut s.gate_threshold, GATE, speech, "Voice gate threshold").on_hover_text(
+                        "The bar shows how sure the AI is that you're talking. The gate opens while it's \
+                         past the marker: drag right if noise gets through, left if words get cut.",
+                    );
+                    ui.label(format!("{:.0}%  Gate threshold", s.gate_threshold));
+                });
+            });
         });
 
         ui.separator();
@@ -440,6 +463,16 @@ impl App {
                     !s.ptt,
                     egui::Checkbox::new(&mut s.vox_squelch, "Without push-to-talk: play them when you start and stop talking"),
                 );
+            });
+            ui.add_enabled_ui(!s.ptt, |ui| {
+                let level = self.radio.lock().unwrap().level_db;
+                ui.horizontal(|ui| {
+                    threshold(ui, &mut s.talk_db, radio::TALK, level, "Voice detection threshold").on_hover_text(
+                        "Without push-to-talk, static and squelch follow your voice: you count as talking \
+                         while the bar is past the marker. Drag right if breathing or noise sets it off.",
+                    );
+                    ui.label(format!("{:.0} dB  Voice detection (no push-to-talk)", s.talk_db));
+                });
             });
         });
 
@@ -492,6 +525,44 @@ impl App {
             config::save(APP, &self.s);
         }
     }
+}
+
+/// Discord-style threshold: the bar shows `level` live, green while it's past the marker. Drag the
+/// marker, or focus it and use the arrow keys, to set `value`. Both are in `range`.
+fn threshold(ui: &mut egui::Ui, value: &mut f32, range: RangeInclusive<f32>, level: f32, name: &str) -> egui::Response {
+    let (lo, hi) = (*range.start(), *range.end());
+    let size = egui::vec2(ui.spacing().slider_width, ui.spacing().interact_size.y);
+    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    if let Some(p) = response.interact_pointer_pos() {
+        *value = egui::remap_clamp(p.x, rect.x_range(), range.clone());
+        response.mark_changed();
+    }
+    if response.has_focus() {
+        let steps = ui.input(|i| i.num_presses(egui::Key::ArrowRight) as f32 - i.num_presses(egui::Key::ArrowLeft) as f32);
+        if steps != 0.0 {
+            *value = (*value + steps * (hi - lo) / 50.0).clamp(lo, hi);
+            response.mark_changed();
+        }
+    }
+    let x = |v: f32| egui::remap_clamp(v, range.clone(), rect.x_range());
+    let bar = rect.shrink2(egui::vec2(0.0, rect.height() / 4.0));
+    let fill = match level > *value {
+        true => egui::Color32::from_rgb(80, 170, 80),
+        false => ui.visuals().widgets.inactive.bg_fill,
+    };
+    let marker = ui.style().interact(&response).fg_stroke.color;
+    let painter = ui.painter();
+    painter.rect_filled(bar, 2.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(egui::Rect::from_x_y_ranges(bar.left()..=x(level), bar.y_range()), 2.0, fill);
+    let m = x(*value);
+    painter.line_segment([egui::pos2(m, rect.top()), egui::pos2(m, rect.bottom())], egui::Stroke::new(3.0, marker));
+    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), *value as f64, name));
+    response
+}
+
+/// Keeps a hand-edited config value in its slider range (NaN too).
+fn clamp(v: f32, range: RangeInclusive<f32>, default: f32) -> f32 {
+    if v.is_nan() { default } else { v.clamp(*range.start(), *range.end()) }
 }
 
 /// Linux: $XDG_DATA_HOME/radio-voice-changer/presets (~/.local/share/...).

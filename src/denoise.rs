@@ -9,9 +9,17 @@ pub const FRAME: usize = 480;
 pub const RATE: u32 = 48_000;
 /// Gate stays open this many frames (300 ms) after the last speech.
 const HOLD_FRAMES: u32 = 30;
-const RNN_SPEECH_PROB: f32 = 0.6;
-/// DeepFilterNet's local SNR estimate in dB (range -15..35).
-const DF_SPEECH_SNR: f32 = 0.0; // measured: no noise frames above 0 dB, ~60% of speech frames
+/// Default voice-gate threshold: the speech score (%) a frame needs to count as speech.
+pub const GATE_THRESHOLD: u8 = 60;
+/// The speech meter's peak falls by this much per frame: full scale in 1 s.
+const METER_FALL: f32 = 0.01;
+
+/// DeepFilterNet's local SNR estimate (dB, -15..35) as a 0-1 speech score, on the same scale as
+/// RNNoise's speech probability. 0 dB maps to 0.6, the default threshold (measured: no noise
+/// frames above 0 dB, ~60% of speech frames); 10 dB and up is 1.
+fn df_score(lsnr: f32) -> f32 {
+    ((lsnr + 15.0) / 25.0).clamp(0.0, 1.0)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Engine {
@@ -38,12 +46,28 @@ impl Strength {
 }
 
 /// Settings the audio thread reads live, without restarting anything.
-#[derive(Default)]
 pub struct Live {
     pub enabled: AtomicBool,
     pub muted: AtomicBool,
     pub gate: AtomicBool,
     pub strength: AtomicU8,
+    /// Voice gate: the speech score (0-100) a frame needs to count as speech.
+    pub gate_threshold: AtomicU8,
+    /// Out, for a meter: the recent peak speech score (0-100). 0 while noise cancellation is off.
+    pub speech: AtomicU8,
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            gate: AtomicBool::new(false),
+            strength: AtomicU8::new(0),
+            gate_threshold: AtomicU8::new(GATE_THRESHOLD),
+            speech: AtomicU8::new(0),
+        }
+    }
 }
 
 enum Model {
@@ -56,6 +80,8 @@ pub struct Denoiser {
     model: Model,
     gain: f32,
     hold: u32,
+    /// Peak speech score for `Live::speech`.
+    meter: f32,
     tmp: [f32; FRAME],
 }
 
@@ -70,37 +96,41 @@ impl Denoiser {
             }
             Engine::RNNoise => Model::Rnn(DenoiseState::new(), Box::new([0.0; FRAME])),
         };
-        Ok(Self { model, gain: 1.0, hold: 0, tmp: [0.0; FRAME] })
+        Ok(Self { model, gain: 1.0, hold: 0, meter: 0.0, tmp: [0.0; FRAME] })
     }
 
     /// Process one 10 ms mono frame in place.
     pub fn process(&mut self, frame: &mut [f32; FRAME], live: &Live) {
         let enabled = live.enabled.load(Relaxed);
         let db = Strength::ALL[live.strength.load(Relaxed) as usize % 4].db();
-        let speech = !enabled
-            || match &mut self.model {
-                Model::Deep(df, applied) => {
-                    if *applied != db {
-                        df.set_atten_lim(db);
-                        *applied = db;
-                    }
-                    let noisy = ArrayView2::from_shape((1, FRAME), &frame[..]).unwrap();
-                    let enh = ArrayViewMut2::from_shape((1, FRAME), &mut self.tmp[..]).unwrap();
-                    let lsnr = df.process(noisy, enh).unwrap_or(-15.0);
-                    frame.copy_from_slice(&self.tmp);
-                    lsnr > DF_SPEECH_SNR
+        // 0-1, None while noise cancellation is off (no model runs).
+        let score = enabled.then(|| match &mut self.model {
+            Model::Deep(df, applied) => {
+                if *applied != db {
+                    df.set_atten_lim(db);
+                    *applied = db;
                 }
-                Model::Rnn(st, dry) => {
-                    let input = frame.map(|s| s * 32768.0);
-                    let vad = st.process_frame(&mut self.tmp, &input);
-                    let g = 10f32.powf(-db / 20.0);
-                    for i in 0..FRAME {
-                        let wet = self.tmp[i] / 32768.0;
-                        (dry[i], frame[i]) = (frame[i], wet * (1.0 - g) + dry[i] * g);
-                    }
-                    vad > RNN_SPEECH_PROB
+                let noisy = ArrayView2::from_shape((1, FRAME), &frame[..]).unwrap();
+                let enh = ArrayViewMut2::from_shape((1, FRAME), &mut self.tmp[..]).unwrap();
+                let lsnr = df.process(noisy, enh).unwrap_or(-15.0);
+                frame.copy_from_slice(&self.tmp);
+                df_score(lsnr)
+            }
+            Model::Rnn(st, dry) => {
+                let input = frame.map(|s| s * 32768.0);
+                let vad = st.process_frame(&mut self.tmp, &input);
+                let g = 10f32.powf(-db / 20.0);
+                for i in 0..FRAME {
+                    let wet = self.tmp[i] / 32768.0;
+                    (dry[i], frame[i]) = (frame[i], wet * (1.0 - g) + dry[i] * g);
                 }
-            };
+                vad
+            }
+        });
+        let threshold = live.gate_threshold.load(Relaxed) as f32 / 100.0;
+        let speech = score.is_none_or(|s| s > threshold);
+        self.meter = score.unwrap_or(0.0).max(self.meter - METER_FALL);
+        live.speech.store((self.meter * 100.0).round() as u8, Relaxed);
 
         if speech {
             self.hold = HOLD_FRAMES;
@@ -154,6 +184,17 @@ mod tests {
                 x ^= x >> 17;
                 x ^= x << 5;
                 (x as f32 / u32::MAX as f32 * 2.0 - 1.0) * amp
+            })
+            .collect()
+    }
+
+    /// A 140 Hz buzz with harmonics, pulsing on and off 3 times a second.
+    fn voice(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                let env = (t * 2.0 * std::f32::consts::PI * 3.0).sin().max(0.0);
+                env * (1..20).map(|h| (t * 140.0 * h as f32 * std::f32::consts::TAU).sin() / h as f32).sum::<f32>() * 0.1
             })
             .collect()
     }
@@ -221,16 +262,29 @@ mod tests {
     }
 
     #[test]
+    fn gate_threshold_decides_what_is_speech() {
+        assert_eq!((df_score(-15.0), df_score(0.0), df_score(35.0)), (0.0, 0.6, 1.0));
+        let input = voice(2 * RATE as usize);
+        for engine in [Engine::RNNoise, Engine::DeepFilterNet] {
+            let gate = |threshold| {
+                let l = live(Strength::High);
+                l.gate.store(true, Relaxed);
+                l.gate_threshold.store(threshold, Relaxed);
+                let out = run(&mut Denoiser::new(engine).unwrap(), &input, &l);
+                (out[out.len() / 2..].iter().all(|&s| s == 0.0), l.speech.load(Relaxed))
+            };
+            let (silent, meter) = gate(GATE_THRESHOLD);
+            assert!(!silent, "{engine:?} gated the voice at the default threshold");
+            assert!(meter > 50, "{engine:?} speech meter only at {meter}");
+            assert!(gate(100).0, "{engine:?} let something through a 100% threshold");
+        }
+    }
+
+    #[test]
     fn rnnoise_dry_path_is_aligned() {
         // Cross-correlate the wet-only output with the input: the peak lag must be one
         // frame, the delay the dry signal gets in the strength blend.
-        let input: Vec<f32> = (0..RATE as usize)
-            .map(|i| {
-                let t = i as f32 / RATE as f32;
-                let env = (t * 2.0 * std::f32::consts::PI * 3.0).sin().max(0.0);
-                env * (1..20).map(|h| (t * 140.0 * h as f32 * std::f32::consts::TAU).sin() / h as f32).sum::<f32>() * 0.1
-            })
-            .collect();
+        let input = voice(RATE as usize);
         let out = run(&mut Denoiser::new(Engine::RNNoise).unwrap(), &input, &live(Strength::Max));
         let corr = |lag: usize| -> f32 { (0..input.len() - lag).map(|i| input[i] * out[i + lag]).sum() };
         let best = (0..2 * FRAME).max_by(|&a, &b| corr(a).total_cmp(&corr(b))).unwrap();
