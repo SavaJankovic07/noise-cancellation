@@ -81,7 +81,7 @@ Versions up to 0.2 shipped a separate tray-only `noise-cancellation` app. It's g
 cargo build --release --workspace
 cargo test --release --workspace
 ```
-The audio engine is the `noise-cancellation` library at the repo root. The app is in `radio/`. Pushing a `v*` tag builds the app for both platforms in GitHub Actions, plus the Windows installer (`packaging/windows/radio-voice-changer.wxs`, built with the WiX Toolset 3 that GitHub's Windows runners come with), and attaches them to a release. The icon is `radio/assets/icon.svg`; after editing it, run `packaging/icons.sh` to regenerate the PNG and ICO.
+The audio engine is the `noise-cancellation` library at the repo root. The app is in `radio/`. Pushing a `v*` tag (or *Actions → build → Run workflow* with the version filled in, which works from a phone browser) builds the app for both platforms in GitHub Actions, plus the Windows installer (`packaging/windows/radio-voice-changer.wxs`, built with the WiX Toolset 3 that GitHub's Windows runners come with), and attaches them to a release. The icon is `radio/assets/icon.svg`; after editing it, run `packaging/icons.sh` to regenerate the PNG and ICO.
 
 ### Install from source on Linux
 With Rust from [rustup.rs](https://rustup.rs) and the libraries above installed:

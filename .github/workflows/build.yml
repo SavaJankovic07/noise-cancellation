@@ -5,6 +5,14 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  # "Run workflow" on the Actions tab: builds, and with a version filled in, also tags this commit
+  # and publishes the release (the same as pushing a v* tag).
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Release this commit as (e.g. v0.4.0, must match Cargo.toml). Leave empty to just build.
+        required: false
+        default: ""
 
 jobs:
   build:
@@ -21,6 +29,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - if: inputs.release != ''
+        name: Check the release version matches Cargo.toml
+        shell: bash
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          want="v$(grep -m1 '^version' radio/Cargo.toml | cut -d '"' -f 2)"
+          [ "$RELEASE" = "$want" ] || { echo "::error::Asked to release $RELEASE, but Cargo.toml says $want"; exit 1; }
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libasound2-dev libclang-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
@@ -49,7 +65,7 @@ jobs:
             *-${{ matrix.suffix }}.msi
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release != '')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -58,6 +74,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" radio-voice-changer-* --repo "$GITHUB_REPOSITORY" --generate-notes
+      # From a tag push the tag exists; from "Run workflow" this creates it on the built commit.
+      - run: gh release create "$TAG" radio-voice-changer-* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release || github.ref_name }}
