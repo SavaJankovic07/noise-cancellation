@@ -2,7 +2,7 @@
 
 > **Disclaimer:** this is a vibecoded project: an AI (Claude) wrote it for me and my friends, and I maintain it solely for us. It's public in case someone else wants it.
 
-**Radio Voice Changer** removes background noise from your microphone (keyboard, fans, dogs, hum) with AI, can optionally make you sound like a military radio for milsim, and gives you the result as a **virtual microphone** to pick in Discord, games, OBS and so on. Turn the radio filter off and it's plain noise cancellation.
+**Radio Voice Changer** removes background noise from your microphone (keyboard, fans, dogs, hum) with AI, can optionally make you sound like a military radio for milsim, and gives you the result as a **virtual microphone** to pick in Discord, games, OBS and so on. Turn the radio filter off and it's plain noise cancellation. Push-to-talk works either way.
 
 It runs on the CPU with no GPU needed: about 5% of one core with DeepFilterNet3, under 1% with RNNoise. This is noise *suppression* on your mic, not headphone ANC.
 
@@ -30,30 +30,30 @@ Closing the window keeps the app running, so your virtual mic, push-to-talk and 
 | Control | What it does |
 |---|---|
 | Microphone | Your real mic. Use *Refresh* after plugging one in |
+| Volume | Output level, with the radio filter on or off. The output never clips past full scale. Presets and share codes include it |
 | Hear myself | Plays the result on your speakers so you can check your setup |
-| Mute | Silences the virtual mic, squelch and static included. Has a global key (see [Keys](#keys)) |
 | Start with system | Launch at login, straight into the tray |
+| Push to talk | Silent unless you hold the key (global, see [Keys](#keys)). With the radio filter on you get the full radio: squelch and static. With it off it's plain push-to-talk on your denoised voice |
+| Mute | Silences the virtual mic, squelch and static included. Has a global key |
+| Hold to talk | On-screen push-to-talk button, for testing |
 | Noise cancellation | Off passes your raw mic through |
 | Engine | **DeepFilterNet3**: best quality, about 40 ms delay. **RNNoise**: lighter, about 10 ms delay, weaker on sudden noises like typing |
 | Strength | Low/Medium/High/Max = 12/24/40/unlimited dB of noise removal. Lower settings sound more natural |
 | Voice gate | Fully silent between words |
-| Radio filter | Off sends your (denoised) voice clean. Push-to-talk still works |
+| Radio filter | Off sends your (denoised) voice clean: no radio sound, squelch or static. Push-to-talk still works |
 | Preset | **Ground**: tactical handheld, bright and driven. **Aircraft**: narrow AM airband, clean. **HF**: long range, dull and full of static. Your saved presets are listed below these |
 | Save preset | Saves the current sound settings under the name you type |
 | Low cut / High cut | The frequency band the radio passes |
 | Distortion | Overdriven transmitter |
 | Lo-fi | Digital sample-rate crunch |
 | Static | Noise level while you're on air (*off* at the left end) |
-| Volume | Output level. The output never clips past full scale |
-| Push to talk | Silent unless you hold the key |
 | Squelch sounds | A squelch click when you key up and a squelch tail when you release |
 | Squelch without push-to-talk | With push-to-talk off, plays the squelch when you start talking and 300 ms after you stop |
-| Hold to talk | On-screen push-to-talk button, for testing |
 
-With push-to-talk on, the virtual mic is silent while you're not transmitting. Set Discord to **Voice Activity** instead of using Discord's own push-to-talk, or the squelch tail gets cut off.
+With push-to-talk on, the virtual mic is silent while you're not transmitting. Set Discord to **Voice Activity** instead of using Discord's own push-to-talk: the app's key already decides when you're heard, and with the radio filter on, Discord's push-to-talk would cut off the squelch tail.
 
 ## Keys
-Push-to-talk (default **F8**) and Mute (toggle, default **F9**) are global keys, so they work while you're in a game.
+Push-to-talk (default **F8**) and Mute (toggle, default **F9**) are global keys, so they work while you're in a game. Push-to-talk uses the same key with the radio filter on or off.
 - **Windows:** click **Bind…** and press any key or mouse button, side buttons included. The game still receives the key.
 - **Linux Wayland (KDE Plasma 6, GNOME 48+, Hyprland):** the app registers both keys with your desktop's shortcut portal on first start. Change them in *System Settings → Shortcuts → Radio Voice Changer*. For a mouse button on KDE, map the button to the key in *System Settings → Mouse*. The portal requires a launcher entry, so the app writes `~/.local/share/applications/io.github.radio_voice_changer.desktop`. Without a portal, bind these commands in your desktop's shortcut settings instead: `radio-voice-changer --ptt` (toggles transmit) and `radio-voice-changer --toggle-mute`.
 - **Linux X11:** type the key (e.g. `F8`, `CapsLock`, `Ctrl+Shift+T`) and press Enter. Mouse buttons aren't supported.
@@ -64,6 +64,9 @@ Push-to-talk (default **F8**) and Mute (toggle, default **F9**) are global keys,
 Saved presets are files in `~/.local/share/radio-voice-changer/presets` on Linux (`$XDG_DATA_HOME`) and `%APPDATA%\radio-voice-changer\presets` on Windows. **Open presets folder** takes you there. Each `.toml` file has the same format as a share code, so you can also send a friend the file and they drop it in. Delete a preset by deleting its file.
 
 Settings live in `~/.config/radio-voice-changer/config.toml` on Linux and `%APPDATA%\radio-voice-changer\config.toml` on Windows.
+
+## Upgrading from 0.3
+Push to talk moved up next to Mute, since it isn't radio-only. Squelch sounds now play only with the radio filter on: with it off, push-to-talk just switches your denoised mic on and off. Volume moved to the top and still applies with the filter off. Your settings carry over.
 
 ## Upgrading from 0.2 or older
 Versions up to 0.2 shipped a separate tray-only `noise-cancellation` app. It's gone: this app does the same with the radio filter off. If you had *Start with system* on in the old app, untick it there before deleting it. Settings don't carry over.

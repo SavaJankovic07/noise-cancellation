@@ -149,7 +149,8 @@ impl Radio {
         let power = frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32;
         self.talk = if power > TALK_LEVEL { TALK_HOLD } else { self.talk.saturating_sub(1) };
         let on = if self.ptt { key } else { self.talk > 0 };
-        if p.squelch && (self.ptt || self.vox_squelch) && on != self.was_on {
+        // Squelch is part of the radio sound: with the filter off, push-to-talk just gates the mic.
+        if p.squelch && self.filter && (self.ptt || self.vox_squelch) && on != self.was_on {
             self.playing = (0, if on { KEY_UP } else { CLIP_LEN });
         }
         self.was_on = on;
@@ -362,9 +363,24 @@ mod tests {
     #[test]
     fn filter_off_passes_voice_untouched() {
         let (mut r, _) = radio(Params::default(), false);
-        r.filter = false;
-        let input = sine(300.0, 0.1);
+        (r.filter, r.vox_squelch) = (false, true); // squelch is a radio sound: none without the filter
+        let input = [vec![0.0; 10 * FRAME], sine(300.0, 0.1), vec![0.0; RATE as usize / 2]].concat();
         assert_eq!(run(&mut r, &input)[FRAME..], input[FRAME..]); // first frame fades in
+    }
+
+    #[test]
+    fn filter_off_push_to_talk_is_plain() {
+        let (mut r, held) = radio(Params::default(), true); // squelch and static on
+        r.filter = false;
+        let speech = sine(300.0, 0.2);
+        assert!(run(&mut r, &speech).iter().all(|&s| s == 0.0), "not held must be silent");
+
+        held.store(true, Relaxed);
+        assert!(run(&mut r, &vec![0.0; RATE as usize / 2]).iter().all(|&s| s == 0.0), "squelch or static");
+        assert_eq!(run(&mut r, &speech), speech, "voice changed while held");
+
+        held.store(false, Relaxed);
+        assert!(run(&mut r, &speech)[FRAME..].iter().all(|&s| s == 0.0), "squelch tail or voice after release");
     }
 
     #[test]

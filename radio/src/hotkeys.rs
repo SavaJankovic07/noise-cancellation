@@ -94,6 +94,9 @@ mod windows {
                 }
             });
         }
+
+        /// "Bind…" needs no explanation.
+        pub fn hint(&self, _: &mut egui::Ui) {}
     }
 
     fn down(vk: u8) -> bool {
@@ -164,8 +167,8 @@ mod linux {
         /// global-hotkey has one event handler per process, so it dispatches by hotkey id.
         X11 { manager: Option<GlobalHotKeyManager>, ids: Arc<Mutex<Vec<Option<u32>>>>, hotkeys: Vec<Option<HotKey>>, errors: Vec<String> },
         /// Wayland apps can't grab keys; the desktop's shortcut portal does it for us.
-        /// Per binding: the bound key, or why there is none.
-        Portal(Arc<Mutex<Vec<String>>>),
+        /// `status` per binding: the bound key, or why there is none.
+        Portal { status: Arc<Mutex<Vec<String>>>, failed: Arc<AtomicBool> },
     }
 
     impl Hotkeys {
@@ -173,16 +176,15 @@ mod linux {
             let n = bindings.len();
             if std::env::var_os("WAYLAND_DISPLAY").is_some() {
                 let status = Arc::new(Mutex::new(vec!["Connecting to the shortcut portal…".to_string(); n]));
-                let s = status.clone();
+                let failed = Arc::new(AtomicBool::new(false));
+                let (s, f) = (status.clone(), failed.clone());
                 std::thread::spawn(move || {
                     if let Err(e) = async_io::block_on(portal(bindings, &s)) {
-                        let msg = format!(
-                            "Shortcut portal failed: {e}\nFor push-to-talk, bind `radio-voice-changer --ptt` (toggles) in your desktop's shortcut settings."
-                        );
-                        s.lock().unwrap().fill(msg);
+                        s.lock().unwrap().fill(format!("Shortcut portal failed: {e}"));
+                        f.store(true, Relaxed);
                     }
                 });
-                return Hotkeys::Portal(status);
+                return Hotkeys::Portal { status, failed };
             }
             let manager = GlobalHotKeyManager::new().map_err(|e| eprintln!("hotkeys disabled: {e}")).ok();
             let ids = Arc::new(Mutex::new(vec![None; n]));
@@ -218,15 +220,11 @@ mod linux {
             }
         }
 
-        /// The key picker for binding `i`.
+        /// The key picker for binding `i`. `hint` explains them all, once.
         pub fn ui(&mut self, ui: &mut egui::Ui, i: usize, key: &mut Key) {
             match self {
-                Hotkeys::Portal(status) => {
+                Hotkeys::Portal { status, .. } => {
                     ui.label(status.lock().unwrap()[i].as_str());
-                    ui.small(
-                        "Change keys in System Settings → Shortcuts. For a mouse button, map it to that key \
-                         (KDE: System Settings → Mouse → extra buttons).",
-                    );
                 }
                 Hotkeys::X11 { errors, .. } => {
                     let error = errors[i].clone();
@@ -240,9 +238,23 @@ mod linux {
                     if !error.is_empty() {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
-                    ui.small("e.g. F8, CapsLock, Ctrl+Shift+T. Press Enter to apply. X11 can't bind mouse buttons.");
                 }
             }
+        }
+
+        /// How to change the keys.
+        pub fn hint(&self, ui: &mut egui::Ui) {
+            ui.small(match self {
+                Hotkeys::Portal { failed, .. } if failed.load(Relaxed) => {
+                    "Instead, bind `radio-voice-changer --ptt` (toggles push-to-talk) and \
+                     `radio-voice-changer --toggle-mute` in your desktop's shortcut settings."
+                }
+                Hotkeys::Portal { .. } => {
+                    "Change keys in System Settings → Shortcuts. For a mouse button, map it to that key \
+                     (KDE: System Settings → Mouse → extra buttons)."
+                }
+                Hotkeys::X11 { .. } => "e.g. F8, CapsLock, Ctrl+Shift+T. Press Enter to apply. X11 can't bind mouse buttons.",
+            });
         }
     }
 

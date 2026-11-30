@@ -339,12 +339,9 @@ impl App {
                 self.devices = self.audio.input_devices();
             }
         });
+        // Applies with the radio filter on or off. Presets and share codes still carry it.
+        ui.add(egui::Slider::new(&mut s.params.volume_db, radio::VOLUME).suffix(" dB").text("Volume"));
         ui.checkbox(&mut s.monitor, "Hear myself (plays the result on your speakers)");
-        let mut muted = self.muted.load(Relaxed);
-        if ui.checkbox(&mut muted, "Mute (silences the virtual mic)").changed() {
-            self.muted.store(muted, Relaxed);
-        }
-        ui.indent("mute key", |ui| self.keys.ui(ui, 1, &mut s.mute_key));
         if let Some(a) = &self.autolaunch
             && ui.checkbox(&mut self.autostart, "Start with system (opens in the tray)").changed()
         {
@@ -353,6 +350,30 @@ impl App {
             }
             self.autostart = a.is_enabled().unwrap_or(false);
         }
+
+        // Same key with the radio filter on or off: squelch and static only play with it on.
+        ui.separator();
+        ui.heading("Push to talk and mute");
+        ui.checkbox(&mut s.ptt, "Push to talk (silent unless you hold the key)");
+        ui.indent("ptt key", |ui| ui.add_enabled_ui(s.ptt, |ui| self.keys.ui(ui, 0, &mut s.ptt_key)));
+        let mut muted = self.muted.load(Relaxed);
+        if ui.checkbox(&mut muted, "Mute (silences the virtual mic)").changed() {
+            self.muted.store(muted, Relaxed);
+        }
+        ui.indent("mute key", |ui| self.keys.ui(ui, 1, &mut s.mute_key));
+        self.keys.hint(ui);
+        ui.horizontal(|ui| {
+            let down = ui.add_enabled(s.ptt, egui::Button::new("Hold to talk")).is_pointer_button_down_on();
+            if down != self.button {
+                self.button = down;
+                self.held.store(down, Relaxed);
+            }
+            match (self.muted.load(Relaxed), !s.ptt || self.held.load(Relaxed)) {
+                (true, _) => ui.colored_label(egui::Color32::from_rgb(230, 140, 30), "● MUTED"),
+                (false, true) => ui.colored_label(egui::Color32::from_rgb(220, 50, 50), "● ON AIR"),
+                (false, false) => ui.weak("○ Standby"),
+            };
+        });
 
         ui.separator();
         ui.heading("Noise cancellation");
@@ -412,32 +433,14 @@ impl App {
                     .custom_formatter(move |v, _| if v <= off as f64 { "off".into() } else { format!("{v:.0} dB") })
                     .text("Static"),
             );
-            ui.add(egui::Slider::new(&mut p.volume_db, radio::VOLUME).suffix(" dB").text("Volume"));
-        });
-
-        ui.separator();
-        ui.heading("Push to talk");
-        ui.checkbox(&mut s.ptt, "On (silent unless you hold the key)");
-        ui.add_enabled_ui(s.ptt, |ui| self.keys.ui(ui, 0, &mut s.ptt_key));
-        ui.checkbox(&mut s.params.squelch, "Squelch sounds at start and end");
-        ui.add_enabled_ui(s.params.squelch, |ui| {
-            ui.add(egui::Slider::new(&mut s.params.squelch_db, radio::SQUELCH).suffix(" dB").text("Squelch volume"));
-            ui.add_enabled(
-                !s.ptt,
-                egui::Checkbox::new(&mut s.vox_squelch, "Without push-to-talk: play them when you start and stop talking"),
-            );
-        });
-        ui.horizontal(|ui| {
-            let down = ui.add_enabled(s.ptt, egui::Button::new("Hold to talk")).is_pointer_button_down_on();
-            if down != self.button {
-                self.button = down;
-                self.held.store(down, Relaxed);
-            }
-            match (self.muted.load(Relaxed), !s.ptt || self.held.load(Relaxed)) {
-                (true, _) => ui.colored_label(egui::Color32::from_rgb(230, 140, 30), "● MUTED"),
-                (false, true) => ui.colored_label(egui::Color32::from_rgb(220, 50, 50), "● ON AIR"),
-                (false, false) => ui.weak("○ Standby"),
-            };
+            ui.checkbox(&mut s.params.squelch, "Squelch sounds at start and end of push-to-talk");
+            ui.add_enabled_ui(s.params.squelch, |ui| {
+                ui.add(egui::Slider::new(&mut s.params.squelch_db, radio::SQUELCH).suffix(" dB").text("Squelch volume"));
+                ui.add_enabled(
+                    !s.ptt,
+                    egui::Checkbox::new(&mut s.vox_squelch, "Without push-to-talk: play them when you start and stop talking"),
+                );
+            });
         });
 
         ui.separator();
