@@ -37,3 +37,7 @@ lto = "thin"
 # tract is unusably slow unoptimized; keep deps fast in dev/test builds
 [profile.dev.package."*"]
 opt-level = 3
+
+# tract's debug-only graph check rejects DeepFilterNet's model ("duplicate name"), which release builds load fine
+[profile.dev.package.tract-core]
+debug-assertions = false
