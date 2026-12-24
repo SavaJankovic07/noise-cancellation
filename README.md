@@ -60,7 +60,7 @@ With push-to-talk on, the virtual mic is silent while you're not transmitting. S
 Push-to-talk (default **F8**) and Mute (toggle, default **F9**) are global keys, so they work while you're in a game. Push-to-talk uses the same key with the radio filter on or off.
 - **Windows:** click **Bind…** and press any key or mouse button, side buttons included. The game still receives the key.
 - **Linux Wayland (KDE Plasma 6, GNOME 48+, Hyprland):** the app registers both keys with your desktop's shortcut portal on first start. Change them in *System Settings → Shortcuts → Radio Voice Changer*. For a mouse button on KDE, map the button to the key in *System Settings → Mouse*. The portal requires a launcher entry, so the app writes `~/.local/share/applications/io.github.radio_voice_changer.desktop` (and its icon) unless `install.sh` already installed one. Without a portal, bind these commands in your desktop's shortcut settings instead: `radio-voice-changer --ptt` (toggles transmit) and `radio-voice-changer --toggle-mute`.
-- **Linux X11:** type the key (e.g. `F8`, `CapsLock`, `Ctrl+Shift+T`) and press Enter. Mouse buttons aren't supported.
+- **Linux X11:** type the key (e.g. `F8`, `CapsLock`, `Ctrl+Shift+T`) and press Enter. A key without modifiers also works while you hold Shift, Ctrl or Alt. Mouse buttons aren't supported.
 
 ## Sharing settings with your squad
 **Copy share code** puts your sound settings on the clipboard as a few lines of text. A friend pastes it into the box and clicks **Apply pasted code**. Codes contain only the sound settings, never device names, and every value is capped to its slider range, so a bad code can't blast anyone's ears.

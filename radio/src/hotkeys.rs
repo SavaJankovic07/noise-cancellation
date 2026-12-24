@@ -160,12 +160,17 @@ mod linux {
     use super::*;
     use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut, Shortcut};
     use futures_util::StreamExt;
-    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+    use global_hotkey::hotkey::{HotKey, Modifiers};
+    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
     use std::sync::{Arc, Mutex};
 
+    /// Hotkey ids and the binding each one belongs to.
+    type Ids = Vec<(u32, usize)>;
+
     pub enum Hotkeys {
-        /// global-hotkey has one event handler per process, so it dispatches by hotkey id.
-        X11 { manager: Option<GlobalHotKeyManager>, ids: Arc<Mutex<Vec<Option<u32>>>>, hotkeys: Vec<Option<HotKey>>, errors: Vec<String> },
+        /// global-hotkey has one event handler per process, so it looks up the binding in `ids`.
+        /// `names` and `errors` are per binding.
+        X11 { manager: Option<GlobalHotKeyManager>, ids: Arc<Mutex<Ids>>, hotkeys: Vec<HotKey>, names: Vec<String>, errors: Vec<String> },
         /// Wayland apps can't grab keys; the desktop's shortcut portal does it for us.
         /// `status` per binding: the bound key, or why there is none.
         Portal { status: Arc<Mutex<Vec<String>>>, failed: Arc<AtomicBool> },
@@ -187,37 +192,46 @@ mod linux {
                 return Hotkeys::Portal { status, failed };
             }
             let manager = GlobalHotKeyManager::new().map_err(|e| eprintln!("hotkeys disabled: {e}")).ok();
-            let ids = Arc::new(Mutex::new(vec![None; n]));
-            let names: Vec<String> = bindings.iter().map(|b| b.key.name.clone()).collect();
+            let ids = Arc::<Mutex<Ids>>::default();
+            let names = bindings.iter().map(|b| b.key.name.clone()).collect();
             let ons: Vec<OnKey> = bindings.into_iter().map(|b| edges(b.on)).collect();
             let lookup = ids.clone();
             GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-                let i = lookup.lock().unwrap().iter().position(|id| *id == Some(e.id));
+                let i = lookup.lock().unwrap().iter().find(|(id, _)| *id == e.id).map(|(_, i)| *i);
                 if let Some(i) = i {
                     ons[i](e.state == HotKeyState::Pressed);
                 }
             }));
-            let mut keys = Hotkeys::X11 { manager, ids, hotkeys: vec![None; n], errors: vec![String::new(); n] };
-            for (i, name) in names.iter().enumerate() {
-                keys.register(i, name);
-            }
+            let mut keys = Hotkeys::X11 { manager, ids, hotkeys: vec![], names, errors: vec![String::new(); n] };
+            keys.register();
             keys
         }
 
-        fn register(&mut self, i: usize, spec: &str) {
-            let Hotkeys::X11 { manager: Some(manager), ids, hotkeys, errors } = self else { return };
-            if let Some(old) = hotkeys[i].take() {
-                let _ = manager.unregister(old);
+        /// Replaces what's registered with the keys in `names`.
+        fn register(&mut self) {
+            let Hotkeys::X11 { manager: Some(manager), ids, hotkeys, names, errors } = self else { return };
+            let _ = manager.unregister_all(hotkeys);
+            hotkeys.clear();
+            let (mut found, mut extra, mut extra_ids) = (vec![], vec![], vec![]);
+            for (i, name) in names.iter().enumerate() {
+                let res = name.parse::<HotKey>().map_err(|e| e.to_string());
+                errors[i] = match res.and_then(|h| manager.register(h).map(|_| h).map_err(|e| e.to_string())) {
+                    Ok(h) => {
+                        hotkeys.push(h);
+                        found.push((h.id(), i));
+                        extra_ids.extend(with_modifiers(h).iter().map(|h| (h.id(), i)));
+                        extra.extend(with_modifiers(h));
+                        String::new()
+                    }
+                    Err(e) => format!("Can't use {name:?}: {e}"),
+                };
             }
-            ids.lock().unwrap()[i] = None;
-            let res = spec.parse::<HotKey>().map_err(|e| e.to_string());
-            match res.and_then(|h| manager.register(h).map(|_| h).map_err(|e| e.to_string())) {
-                Ok(h) => {
-                    (hotkeys[i], errors[i]) = (Some(h), String::new());
-                    ids.lock().unwrap()[i] = Some(h.id());
-                }
-                Err(e) => errors[i] = format!("Can't use {spec:?}: {e}"),
-            }
+            // Last, so the keys themselves win: one can be the other plus Ctrl. Combinations that
+            // another program has are left to it.
+            let _ = manager.register_all(&extra);
+            hotkeys.extend(extra);
+            found.extend(extra_ids);
+            *ids.lock().unwrap() = found;
         }
 
         /// The key picker for binding `i`. `hint` explains them all, once.
@@ -226,14 +240,15 @@ mod linux {
                 Hotkeys::Portal { status, .. } => {
                     ui.label(status.lock().unwrap()[i].as_str());
                 }
-                Hotkeys::X11 { errors, .. } => {
+                Hotkeys::X11 { errors, names, .. } => {
                     let error = errors[i].clone();
                     let edit = ui.horizontal(|ui| {
                         ui.label("Key:");
                         ui.text_edit_singleline(&mut key.name)
                     });
                     if edit.inner.lost_focus() {
-                        self.register(i, &key.name);
+                        names[i].clone_from(&key.name);
+                        self.register();
                     }
                     if !error.is_empty() {
                         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -256,6 +271,17 @@ mod linux {
                 Hotkeys::X11 { .. } => "e.g. F8, CapsLock, Ctrl+Shift+T. Press Enter to apply. X11 can't bind mouse buttons.",
             });
         }
+    }
+
+    /// X11 only reports a key with exactly the modifiers asked for, but in a game Shift (sprint) or
+    /// Ctrl (crouch) is often held already. So a plain key is also registered with those.
+    pub fn with_modifiers(key: HotKey) -> Vec<HotKey> {
+        if !key.mods.is_empty() {
+            return vec![];
+        }
+        let all = [Modifiers::SHIFT, Modifiers::CONTROL, Modifiers::ALT];
+        let some = |bits: usize| (0..all.len()).filter(|i| bits >> i & 1 == 1).map(|i| all[i]).collect::<Modifiers>();
+        (1..1 << all.len()).map(|bits| HotKey::new(Some(some(bits)), key.key)).collect()
     }
 
     /// Updates the status of every binding mentioned in `shortcuts`.
@@ -363,5 +389,18 @@ mod tests {
             on(down);
         }
         assert_eq!(n.load(Relaxed), 2); // auto-repeat presses don't re-toggle mute
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn plain_keys_also_work_with_modifiers_held() {
+        use global_hotkey::hotkey::HotKey;
+        let names = |key: &str| linux::with_modifiers(key.parse().unwrap()).iter().map(HotKey::to_string).collect::<Vec<_>>();
+        let f8 = names("F8");
+        assert_eq!(f8.len(), 7, "{f8:?}");
+        for key in ["shift+F8", "control+F8", "shift+control+F8", "shift+control+alt+F8"] {
+            assert!(f8.iter().any(|k| k == key), "no {key} in {f8:?}");
+        }
+        assert!(names("Ctrl+F8").is_empty());
     }
 }
