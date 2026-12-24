@@ -481,11 +481,14 @@ impl App {
             let builtin = PRESETS.iter().map(|(n, p)| (*n, p));
             let mut all = builtin.chain(self.user_presets.iter().map(|(n, p)| (n.as_str(), p)));
             let preset = all.clone().find(|(_, p)| **p == s.params).map_or("Custom", |(n, _)| n);
-            egui::ComboBox::from_label("Preset").selected_text(preset).show_ui(ui, |ui| {
+            let list = egui::ComboBox::from_label("Preset").selected_text(preset).show_ui(ui, |ui| {
                 for (name, p) in all.by_ref() {
                     ui.selectable_value(&mut s.params, *p, name);
                 }
             });
+            if list.response.clicked() {
+                self.user_presets = load_presets(); // files can be added or deleted by hand
+            }
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("Preset name").desired_width(140.0));
                 if ui.button("Save preset").clicked() {
@@ -497,7 +500,6 @@ impl App {
                 }
                 if ui.button("Open presets folder").clicked() {
                     open_folder(&presets_dir());
-                    self.user_presets = load_presets(); // pick up files added by hand
                 }
             });
             if !self.preset_msg.is_empty() {
