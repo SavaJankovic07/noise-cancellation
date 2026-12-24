@@ -262,6 +262,10 @@ impl Biquad {
         let y = self.b[0] * x + self.z[0];
         self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
         self.z[1] = self.b[2] * x - self.a[1] * y;
+        // In silence the state decays into denormals, which are ~10x slower to compute with.
+        if self.z[0].abs() < 1e-20 && self.z[1].abs() < 1e-20 {
+            self.z = [0.0; 2];
+        }
         y
     }
 }
@@ -311,6 +315,14 @@ mod tests {
         for f in [100.0, 8000.0] {
             assert!(level(f) < mid - 12.0, "{f} Hz only {} dB below 1 kHz", mid - level(f));
         }
+    }
+
+    #[test]
+    fn silence_leaves_no_denormals_in_the_filters() {
+        let (mut r, _) = radio(Params::default(), false);
+        run(&mut r, &[sine(1000.0, 0.1), vec![0.0; RATE as usize]].concat());
+        let state: Vec<f32> = r.voice.iter().flat_map(|band| &band.0).flat_map(|b| b.z).collect();
+        assert!(state.iter().all(|z| !z.is_subnormal()), "slow to compute with: {state:?}");
     }
 
     #[test]
