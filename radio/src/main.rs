@@ -214,15 +214,19 @@ struct Window<'a> {
 
 impl eframe::App for Window<'_> {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // Polls tray clicks, push-to-talk/mute state, and dead audio streams; animates the meters.
+        // Here and not in `ui`, which isn't called while the window is minimized.
+        ctx.request_repaint_after(Duration::from_millis(50));
         self.app.tick();
         match self.tray.and_then(Tray::poll) {
-            Some(TrayCmd::Show) => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
-            // Minimized to the taskbar (unknown on Wayland): restore it rather than hide it.
-            Some(TrayCmd::Toggle) if ctx.input(|i| i.viewport().minimized == Some(true)) => {
+            // Back to the tray, but if it's minimized to the taskbar (unknown on Wayland), restore it.
+            Some(TrayCmd::Toggle) if ctx.input(|i| i.viewport().minimized != Some(true)) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(TrayCmd::Show | TrayCmd::Toggle) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
-            Some(TrayCmd::Toggle) => ctx.send_viewport_cmd(egui::ViewportCommand::Close), // back to the tray
             Some(TrayCmd::Quit) => {
                 self.app.quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -233,8 +237,6 @@ impl eframe::App for Window<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.app.ui(ui);
-        // Polls tray clicks, push-to-talk/mute state, and async audio errors; animates the meters.
-        ui.ctx().request_repaint_after(Duration::from_millis(50));
     }
 }
 
