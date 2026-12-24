@@ -432,15 +432,15 @@ mod tests {
         assert_eq!(run(&[0x77]), [true]);
         key.store(0, Relaxed); // "Bind…" with the old key held
         assert_eq!(run(&[0x77]), [false]);
-        assert_eq!(run(&[]), []);
-        assert_eq!(run(&[0x79]), []); // F10 to bind it, still down when it's being watched
+        assert!(run(&[]).is_empty());
+        assert!(run(&[0x79]).is_empty()); // F10 to bind it, still down when it's being watched
         assert_eq!(key.load(Relaxed), 0x79);
-        assert_eq!(run(&[]), []);
+        assert!(run(&[]).is_empty());
         assert_eq!(run(&[0x79]), [true]);
         assert_eq!(run(&[]), [false]);
         key.store(0, Relaxed);
         run(&[]);
-        assert_eq!(run(&[0x1B]), []); // Esc keeps the old one
+        assert!(run(&[0x1B]).is_empty()); // Esc keeps the old one
         assert_eq!(key.load(Relaxed), 0x79);
     }
 
