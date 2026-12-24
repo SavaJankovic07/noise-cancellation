@@ -83,6 +83,10 @@ fn recovers_when_the_mic_or_pipewire_comes_back() {
     plug_in_mic();
     wait(&mut audio, "mic plugged in", |a| a.error().is_none());
 
+    // Only real mics are listed: not our own, and not what other programs (here: we) record with.
+    audio.refresh_devices();
+    assert_eq!(audio.input_devices(), [MIC]);
+
     drop(server);
     wait(&mut audio, "PipeWire gone", |a| a.error().is_some());
     let _server = start_server(&conf);

@@ -120,10 +120,13 @@ impl Audio {
     }
 
     /// Real microphones only: never our own virtual mic (feedback loop), never PipeWire's
-    /// "default_input" placeholder (it follows the system default, which may be our mic).
+    /// "default_input" placeholder (it follows the system default, which may be our mic), never
+    /// the streams of programs that are recording.
     fn devices(&self) -> Vec<cpal::Device> {
         let Some(Ok(devs)) = self.host.as_ref().map(HostTrait::input_devices) else { return vec![] };
         devs.filter(|d| !d.supports_output()) // PipeWire lists sinks as duplex; keep real sources
+            // cpal lists recording streams as devices too, and only their Debug output tells.
+            .filter(|d| !format!("{d:?}").contains("role: StreamInput"))
             .filter(|d| {
                 let n = name(d);
                 !n.contains(self.mic) && n != "default_input"
