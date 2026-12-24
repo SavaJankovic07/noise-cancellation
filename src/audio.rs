@@ -8,9 +8,12 @@ use std::time::{Duration, Instant};
 const CABLE_PLAYBACK: &str = "CABLE Input";
 
 const RING: usize = RATE as usize; // 1 s
-/// Clock-drift control: when more than HIGH samples are queued, drop the oldest down to TARGET.
+/// Clock-drift control: when more than HIGH samples are left over in every read for a second, drop
+/// the oldest down to TARGET. The mic's blocks can be long: only the lowest level shows drift.
 const HIGH: usize = 2400; // 50 ms
 const TARGET: usize = 960; // 20 ms
+/// More than this is no block but a backlog (nobody was recording): drop it right away.
+const BACKLOG: usize = RING / 2;
 
 type Prod = Arc<Mutex<Option<HeapProd<f32>>>>;
 /// Why a stream died or couldn't be opened. Each opening gets a new slot, so a late error from the
@@ -269,26 +272,52 @@ fn open_cable(host: Option<&cpal::Host>, cons: HeapCons<f32>, error: &ErrSlot) -
     play(&dev, cons, error)
 }
 
-fn play(dev: &cpal::Device, mut cons: HeapCons<f32>, error: &ErrSlot) -> Result<cpal::Stream, String> {
+fn play(dev: &cpal::Device, cons: HeapCons<f32>, error: &ErrSlot) -> Result<cpal::Stream, String> {
     let ch = dev.default_output_config().map_err(err)?.channels();
     let config = cpal::StreamConfig { channels: ch, sample_rate: RATE, buffer_size: cpal::BufferSize::Default };
+    let mut player = Player::new(cons);
     let stream = dev
-        .build_output_stream(config, move |out: &mut [f32], _: &_| fill(&mut cons, out, ch as usize), reporter(error), None)
+        .build_output_stream(config, move |out: &mut [f32], _: &_| player.fill(out, ch as usize), reporter(error), None)
         .map_err(err)?;
     stream.play().map_err(err)?;
     Ok(stream)
 }
 
-/// Fill an interleaved output buffer from the mono ring. Underflow plays silence.
-// shortcut: drift is fixed by dropping/padding samples (rare clicks), use adaptive resampling if audible
-pub fn fill(cons: &mut HeapCons<f32>, out: &mut [f32], channels: usize) {
-    let frames = out.len() / channels;
-    let queued = cons.occupied_len();
-    if queued > frames + HIGH {
-        cons.skip(queued - frames - TARGET);
+/// The reading end of a ring, for a real-time output callback.
+pub struct Player {
+    cons: HeapCons<f32>,
+    /// The fewest samples left after a read, over the last `seen` samples.
+    low: usize,
+    seen: usize,
+}
+
+impl Player {
+    pub fn new(cons: HeapCons<f32>) -> Self {
+        Self { cons, low: usize::MAX, seen: 0 }
     }
-    for f in out.chunks_mut(channels) {
-        f.fill(cons.try_pop().unwrap_or(0.0));
+
+    /// Fill an interleaved output buffer from the mono ring. Underflow plays silence.
+    // shortcut: drift is fixed by dropping/padding samples (rare clicks), use adaptive resampling if audible
+    pub fn fill(&mut self, out: &mut [f32], channels: usize) {
+        let frames = out.len() / channels;
+        let left = self.cons.occupied_len().saturating_sub(frames);
+        (self.low, self.seen) = (self.low.min(left), self.seen + frames);
+        let extra = if left > BACKLOG {
+            left
+        } else if self.seen >= RATE as usize && self.low > HIGH {
+            self.low
+        } else {
+            0
+        };
+        if extra > 0 {
+            self.cons.skip(extra - TARGET);
+        }
+        if extra > 0 || self.seen >= RATE as usize {
+            (self.low, self.seen) = (usize::MAX, 0);
+        }
+        for f in out.chunks_mut(channels) {
+            f.fill(self.cons.try_pop().unwrap_or(0.0));
+        }
     }
 }
 
@@ -324,16 +353,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fill_handles_drift_and_underflow() {
-        let (mut prod, mut cons) = HeapRb::<f32>::new(RING).split();
+    fn fill_handles_backlog_drift_and_underflow() {
+        let (mut prod, cons) = HeapRb::<f32>::new(RING).split();
+        let mut player = Player::new(cons);
         let mut out = [1.0f32; 2 * 256];
-        fill(&mut cons, &mut out, 2); // empty -> silence
+        player.fill(&mut out, 2); // empty -> silence
         assert!(out.iter().all(|&s| s == 0.0));
 
-        prod.push_slice(&(0..10_000).map(|i| i as f32).collect::<Vec<_>>());
-        fill(&mut cons, &mut out, 2); // backlog trimmed to TARGET after this read
-        assert_eq!(cons.occupied_len(), TARGET);
+        prod.push_slice(&(0..40_000).map(|i| i as f32).collect::<Vec<_>>());
+        player.fill(&mut out, 2); // backlog trimmed to TARGET after this read
+        assert_eq!(prod.occupied_len(), TARGET);
         assert_eq!(out[0], out[1]); // mono duplicated to both channels
-        assert_eq!(out[0], (10_000 - 256 - TARGET) as f32); // oldest samples dropped
+        assert_eq!(out[0], (40_000 - 256 - TARGET) as f32); // oldest samples dropped
+
+        prod.push_slice(&[0.0; HIGH]);
+        for second in 0..2 {
+            assert_eq!(prod.occupied_len() > HIGH, second == 0); // drift: a level that stays high
+            for _ in 0..RATE.div_ceil(256) {
+                prod.push_slice(&[0.0; 256]);
+                player.fill(&mut out, 2);
+            }
+        }
+        assert_eq!(prod.occupied_len(), TARGET);
+    }
+
+    /// Plays a mic that delivers `mic` samples at a time, `ppm` too fast, to an app that reads
+    /// `app` at a time. Returns the breaks (silence or skips) in a minute and the highest level.
+    fn breaks(mic: usize, app: usize, ppm: f64) -> (usize, usize) {
+        let (mut prod, cons) = HeapRb::<f32>::new(RING).split();
+        let mut player = Player::new(cons);
+        let mut out = vec![0f32; app];
+        let (mut breaks, mut max) = (0, 0);
+        let (mut recorded, mut pushed, mut last) = (0, 0, 0.0);
+        for read in 1..=65 * RATE as usize / app {
+            // The denoiser passes on whole frames of the blocks that have arrived by now.
+            while (recorded + mic) as f64 <= (read * app) as f64 * (1.0 + ppm * 1e-6) {
+                recorded += mic;
+            }
+            while pushed + FRAME <= recorded {
+                prod.push_slice(&[1.0; FRAME].map(|_| {
+                    pushed += 1;
+                    pushed as f32
+                }));
+            }
+            player.fill(&mut out, 1);
+            max = max.max(prod.occupied_len());
+            // Settling in at the start doesn't count.
+            if read * app > 5 * RATE as usize {
+                breaks += (out[0] != last + 1.0 || out.windows(2).any(|w| w[1] != w[0] + 1.0)) as usize; // numbered
+            }
+            last = out[app - 1];
+        }
+        (breaks, max)
+    }
+
+    #[test]
+    fn long_mic_blocks_play_without_breaks() {
+        for (mic, app) in [(1024, 480), (2048, 256), (4096, 256), (4096, 1024)] {
+            for ppm in [-20.0, 20.0] {
+                let (breaks, max) = breaks(mic, app, ppm);
+                println!("mic {mic}, app {app}, {ppm} ppm: {breaks} breaks a minute, at most {max} queued");
+                assert!(breaks <= 3, "mic {mic}, app {app}, {ppm} ppm: {breaks} breaks a minute");
+                assert!(max <= mic + app + HIGH + 2 * TARGET, "mic {mic}, app {app}, {ppm} ppm: latency grew to {max}");
+            }
+        }
     }
 }

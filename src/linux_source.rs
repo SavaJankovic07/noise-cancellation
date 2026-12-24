@@ -1,6 +1,6 @@
 //! The virtual mic PipeWire node: an output stream with media.class=Audio/Source,
 //! which apps see as a regular microphone. It disappears when the process exits.
-use crate::audio::{ErrSlot, fill};
+use crate::audio::{ErrSlot, Player};
 use crate::denoise::RATE;
 use pipewire as pw;
 use pw::{properties::properties, spa};
@@ -48,8 +48,8 @@ fn run(cons: HeapCons<f32>, name: &str, ready: &std::sync::mpsc::Sender<Result<(
     )?;
 
     let _listener = stream
-        .add_local_listener_with_user_data((cons, vec![0f32; 8192]))
-        .process(|stream, (cons, buf)| {
+        .add_local_listener_with_user_data((Player::new(cons), vec![0f32; 8192]))
+        .process(|stream, (player, buf)| {
             let Some(mut buffer) = stream.dequeue_buffer() else { return };
             let requested = buffer.requested() as usize;
             let data = &mut buffer.datas_mut()[0];
@@ -62,7 +62,7 @@ fn run(cons: HeapCons<f32>, name: &str, ready: &std::sync::mpsc::Sender<Result<(
                 if buf.len() < n {
                     buf.resize(n, 0.0);
                 }
-                fill(cons, &mut buf[..n], 1);
+                player.fill(&mut buf[..n], 1);
                 for (b, s) in bytes.chunks_exact_mut(4).zip(&buf[..n]) {
                     b.copy_from_slice(&s.to_le_bytes());
                 }
