@@ -478,17 +478,19 @@ impl App {
         ui.heading("Radio filter");
         ui.checkbox(&mut s.filter, "On");
         ui.add_enabled_ui(s.filter, |ui| {
+            // Before the list opens, which is when it takes its size.
+            let list = ui.make_persistent_id(egui::IdSalt::new("preset"));
+            if ui.ctx().read_response(list).is_some_and(|r| r.clicked()) {
+                self.user_presets = load_presets(); // files can be added or deleted by hand
+            }
             let builtin = PRESETS.iter().map(|(n, p)| (*n, p));
             let mut all = builtin.chain(self.user_presets.iter().map(|(n, p)| (n.as_str(), p)));
             let preset = all.clone().find(|(_, p)| **p == s.params).map_or("Custom", |(n, _)| n);
-            let list = egui::ComboBox::from_label("Preset").selected_text(preset).show_ui(ui, |ui| {
+            egui::ComboBox::new("preset", "Preset").selected_text(preset).show_ui(ui, |ui| {
                 for (name, p) in all.by_ref() {
                     ui.selectable_value(&mut s.params, *p, name);
                 }
             });
-            if list.response.clicked() {
-                self.user_presets = load_presets(); // files can be added or deleted by hand
-            }
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("Preset name").desired_width(140.0));
                 if ui.button("Save preset").clicked() {
