@@ -161,9 +161,13 @@ mod windows {
             6 => "Mouse 5 (forward)".into(),
             _ => {
                 let mut buf = [0u16; 64];
+                // Navigation keys, Win, Menu, Num / and Num Lock: without the flag they get the name
+                // of the numpad key with the same scan code.
+                let extended = matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B..=0x5D | 0x6F | 0x90) as u32;
                 // SAFETY: buf outlives the call and its length is passed.
                 let n = unsafe {
-                    GetKeyNameTextW((MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) << 16) as i32, buf.as_mut_ptr(), 64)
+                    let lparam = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) << 16 | extended << 24;
+                    GetKeyNameTextW(lparam as i32, buf.as_mut_ptr(), 64)
                 };
                 match n > 0 {
                     true => String::from_utf16_lossy(&buf[..n as usize]),
