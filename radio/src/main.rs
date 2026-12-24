@@ -76,16 +76,18 @@ impl Default for Settings {
 }
 
 fn main() -> eframe::Result {
-    let instance = noise_cancellation::instance::claim(APP, &["ptt", "toggle-mute"]);
+    let instance = noise_cancellation::instance::claim(APP, &["ptt", "toggle-mute", "show"]);
     let (held, muted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let show = Arc::new(AtomicBool::new(false));
     // `radio-voice-changer --ptt` / `--toggle-mute`: for desktops without a shortcut portal.
     #[cfg(unix)]
     {
-        let (held, muted) = (held.clone(), muted.clone());
+        let (held, muted, show) = (held.clone(), muted.clone(), show.clone());
         std::thread::spawn(move || {
             loop {
                 match instance.received() {
                     Some("ptt") => drop(held.fetch_xor(true, Relaxed)),
+                    Some("show") => show.store(true, Relaxed),
                     Some(_) => drop(muted.fetch_xor(true, Relaxed)),
                     None => std::thread::sleep(Duration::from_millis(20)),
                 }
@@ -94,7 +96,7 @@ fn main() -> eframe::Result {
     }
     #[cfg(windows)]
     drop(instance);
-    let tray = Tray::new(muted.clone());
+    let tray = Tray::new(muted.clone(), show);
     let mut app = App::new(held, muted);
     if std::env::args().any(|a| a == HIDDEN)
         && let Some(tray) = &tray
@@ -126,7 +128,7 @@ fn main() -> eframe::Result {
         }
         // The window closed (eframe returns): keep running in the tray until "Open".
         match &tray {
-            Some(tray) if !app.quit && tray.wait_for_show(&mut app) => continue,
+            Some(tray) if !app.quit && desktop_has_tray() && tray.wait_for_show(&mut app) => continue,
             _ => return Ok(()),
         }
     }
@@ -147,14 +149,16 @@ struct Tray {
     quit: MenuItem,
     muted: Arc<AtomicBool>,
     shown_muted: std::cell::Cell<bool>,
+    /// The app was started again: open the window.
+    show_again: Arc<AtomicBool>,
 }
 
 const GREEN: [u8; 3] = [110, 140, 70];
 const RED: [u8; 3] = [220, 50, 50];
 
 impl Tray {
-    /// None when the desktop has no tray: closing the window then quits.
-    fn new(muted: Arc<AtomicBool>) -> Option<Self> {
+    /// None without D-Bus: closing the window then quits.
+    fn new(muted: Arc<AtomicBool>, show_again: Arc<AtomicBool>) -> Option<Self> {
         let (show, quit) = (MenuItem::new("Open", true, None), MenuItem::new("Quit", true, None));
         let menu = Menu::new();
         menu.append_items(&[&show, &quit]).ok()?;
@@ -166,7 +170,7 @@ impl Tray {
             .build()
             .map_err(|e| eprintln!("no tray icon: {e}"))
             .ok()?;
-        Some(Self { icon, show, quit, muted, shown_muted: false.into() })
+        Some(Self { icon, show, quit, muted, shown_muted: false.into(), show_again })
     }
 
     /// Also keeps the icon colour in step with mute, which hotkeys can change anytime.
@@ -175,6 +179,9 @@ impl Tray {
         if self.shown_muted.replace(muted) != muted {
             let _ = self.icon.set_icon(Some(noise_cancellation::tray::dot(if muted { RED } else { GREEN })));
             let _ = self.icon.set_tooltip(Some(if muted { "Radio Voice Changer (muted)" } else { "Radio Voice Changer" }));
+        }
+        if self.show_again.swap(false, Relaxed) {
+            return Some(TrayCmd::Show);
         }
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
@@ -204,6 +211,21 @@ impl Tray {
             }
         }
     }
+}
+
+/// Without one (e.g. GNOME without the AppIndicator extension) the icon is just invisible, and
+/// closing the window has to quit, or the app would keep listening with no way to stop it.
+fn desktop_has_tray() -> bool {
+    #[cfg(target_os = "linux")]
+    return async_io::block_on(async {
+        use ashpd::zbus::{Connection, fdo::DBusProxy, names::BusName};
+        let bus = Connection::session().await?;
+        let tray = BusName::from_static_str("org.kde.StatusNotifierWatcher")?;
+        Ok::<_, ashpd::zbus::Error>(DBusProxy::new(&bus).await?.name_has_owner(tray).await?)
+    })
+    .unwrap_or(false);
+    #[cfg(windows)]
+    true
 }
 
 /// One opening of the window. Audio and settings live in `App`, which outlives it.

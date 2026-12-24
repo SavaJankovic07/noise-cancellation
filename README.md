@@ -26,7 +26,7 @@ Everything is in the window. The tray icon is only there so the app can keep run
 - **Right-click** for **Open** and **Quit**.
 - The icon is green normally and **red while muted**.
 
-Closing the window keeps the app running, so your virtual mic, push-to-talk and mute keep working. Only one copy runs at a time.
+Closing the window keeps the app running, so your virtual mic, push-to-talk and mute keep working. Only on a Linux desktop without a tray, closing it quits the app. Only one copy runs at a time: on Linux, starting it again opens the window of the one that's running.
 
 ## Controls
 | Control | What it does |
