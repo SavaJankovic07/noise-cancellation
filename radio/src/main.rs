@@ -657,10 +657,15 @@ fn save_preset(name: &str, params: &Params) -> Result<String, String> {
     Ok(name)
 }
 
-/// A plain file name: no path separators, characters Windows forbids, or leading dots.
+/// A plain file name: no path separators, characters or names Windows forbids, or leading dots.
 fn safe_file_name(name: &str) -> String {
     let name: String = name.chars().filter(|c| !r#"/\:*?"<>|"#.contains(*c) && !c.is_control()).collect();
-    name.trim().trim_start_matches('.').trim().to_string()
+    let name = name.trim().trim_start_matches('.').trim();
+    // Windows takes these for devices, with any extension.
+    let device = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    let numbered = |p| device.strip_prefix(p).is_some_and(|n| n.len() == 1 && ('1'..='9').contains(&n.chars().next().unwrap()));
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&device.as_str()) || numbered("COM") || numbered("LPT");
+    if reserved { format!("_{name}") } else { name.to_string() }
 }
 
 fn open_folder(path: &Path) {
@@ -678,5 +683,8 @@ mod tests {
         assert_eq!(super::safe_file_name(" ..hidden "), "hidden");
         assert_eq!(super::safe_file_name("C:\\Squad <Alpha>?"), "CSquad Alpha");
         assert_eq!(super::safe_file_name("..."), "");
+        for (name, safe) in [("COM1", "_COM1"), ("nul", "_nul"), ("Aux.2", "_Aux.2"), ("COM10", "COM10"), ("Convoy", "Convoy")] {
+            assert_eq!(super::safe_file_name(name), safe);
+        }
     }
 }
