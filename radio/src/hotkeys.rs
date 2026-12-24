@@ -48,6 +48,47 @@ fn edges(on: OnKey) -> OnKey {
     })
 }
 
+/// Windows: watches one key, or waits for the user to press the one to bind while it's 0.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Poller {
+    last: u8,
+    was_down: bool,
+    before: Option<[bool; 256]>,
+}
+
+#[cfg(any(windows, test))]
+impl Poller {
+    /// `down` says whether a key is down right now.
+    fn step(&mut self, key: &std::sync::atomic::AtomicU8, on: &OnKey, down: impl Fn(u8) -> bool) {
+        match key.load(Relaxed) {
+            0 => {
+                if std::mem::take(&mut self.was_down) {
+                    on(false); // still held when "Bind…" was clicked
+                }
+                // Skip 1 (left click): that's the click on "Bind…".
+                let now: [bool; 256] = std::array::from_fn(|v| v > 1 && down(v as u8));
+                if let Some(prev) = self.before
+                    && let Some(v) = (0..256).find(|&v| now[v] && !prev[v])
+                {
+                    let vk = if v == 0x1B { self.last } else { v as u8 }; // Esc cancels
+                    self.was_down = now[vk as usize]; // this press only binds
+                    key.store(vk, Relaxed);
+                }
+                self.before = Some(now);
+            }
+            vk => {
+                (self.last, self.before) = (vk, None);
+                let d = down(vk);
+                if d != self.was_down {
+                    self.was_down = d;
+                    on(d); // only on change, so the on-screen button still works
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub use windows::Hotkeys;
 
@@ -105,28 +146,9 @@ mod windows {
     }
 
     fn poll(key: &AtomicU8, on: &OnKey) {
-        let (mut last, mut was_down, mut before) = (key.load(Relaxed), false, None::<[bool; 256]>);
+        let mut poller = Poller::default();
         loop {
-            match key.load(Relaxed) {
-                0 => {
-                    // Skip 1 (left click): that's the click on "Bind…".
-                    let now: [bool; 256] = std::array::from_fn(|v| v > 1 && down(v as u8));
-                    if let Some(prev) = before
-                        && let Some(v) = (0..256).find(|&v| now[v] && !prev[v])
-                    {
-                        key.store(if v == 0x1B { last } else { v as u8 }, Relaxed); // Esc cancels
-                    }
-                    before = Some(now);
-                }
-                vk => {
-                    (last, before) = (vk, None);
-                    let d = down(vk);
-                    if d != was_down {
-                        was_down = d;
-                        on(d); // only on change, so the on-screen button still works
-                    }
-                }
-            }
+            poller.step(key, on, down);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
@@ -389,6 +411,33 @@ mod tests {
             on(down);
         }
         assert_eq!(n.load(Relaxed), 2); // auto-repeat presses don't re-toggle mute
+    }
+
+    #[test]
+    fn binding_a_key_does_not_press_it() {
+        use std::sync::atomic::AtomicU8;
+        let log = Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = log.clone();
+        let on = edges(Box::new(move |down| seen.lock().unwrap().push(down)));
+        let (key, mut poller) = (AtomicU8::new(0x77), Poller::default());
+        let mut run = |held: &[u8]| {
+            poller.step(&key, &on, |vk| held.contains(&vk));
+            poller.step(&key, &on, |vk| held.contains(&vk));
+            std::mem::take(&mut *log.lock().unwrap())
+        };
+        assert_eq!(run(&[0x77]), [true]);
+        key.store(0, Relaxed); // "Bind…" with the old key held
+        assert_eq!(run(&[0x77]), [false]);
+        assert_eq!(run(&[]), []);
+        assert_eq!(run(&[0x79]), []); // F10 to bind it, still down when it's being watched
+        assert_eq!(key.load(Relaxed), 0x79);
+        assert_eq!(run(&[]), []);
+        assert_eq!(run(&[0x79]), [true]);
+        assert_eq!(run(&[]), [false]);
+        key.store(0, Relaxed);
+        run(&[]);
+        assert_eq!(run(&[0x1B]), []); // Esc keeps the old one
+        assert_eq!(key.load(Relaxed), 0x79);
     }
 
     #[test]
