@@ -313,7 +313,8 @@ impl App {
             eprintln!("can't create {}: {e}", presets_dir().display());
         }
         let autolaunch = std::env::current_exe().ok().and_then(|exe| {
-            AutoLaunchBuilder::new().set_app_name(APP).set_app_path(exe.to_str()?).set_args(&[HIDDEN]).build().ok()
+            let exe = format!("\"{}\"", exe.to_str()?); // written as is, and the path can have spaces
+            AutoLaunchBuilder::new().set_app_name(APP).set_app_path(&exe).set_args(&[HIDDEN]).build().ok()
         });
         let autostart = autolaunch.as_ref().is_some_and(|a| a.is_enabled().unwrap_or(false));
         // Point "Start with system" at this copy, e.g. after switching from a download to an install.
