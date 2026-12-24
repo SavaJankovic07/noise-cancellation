@@ -531,7 +531,8 @@ impl App {
                 ui.ctx().copy_text(s.params.share_code());
                 self.share_msg = "Copied. Paste it to your friends.".into();
             }
-            if ui.button("Apply pasted code").clicked() {
+            let pasted = !self.paste.trim().is_empty(); // it's cleared once applied: a double-click applies it once
+            if ui.add_enabled(pasted, egui::Button::new("Apply pasted code")).clicked() {
                 self.share_msg = match Params::from_share_code(&self.paste) {
                     Ok(p) => {
                         s.params = p;

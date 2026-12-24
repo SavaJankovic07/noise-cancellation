@@ -69,8 +69,14 @@ impl Params {
         format!("# radio-voice-changer share code\n{}", toml::to_string(self).unwrap())
     }
 
+    /// Missing settings get their default, but text without any isn't a code.
     pub fn from_share_code(text: &str) -> Result<Self, String> {
-        toml::from_str::<Params>(text).map(Params::clamp).map_err(|e| e.message().to_string())
+        let known = toml::Table::try_from(Params::default()).unwrap();
+        let code = text.parse::<toml::Table>().map_err(|e| e.message().to_string())?;
+        if !code.keys().any(|k| known.contains_key(k)) {
+            return Err("there are no sound settings in it".into());
+        }
+        code.try_into::<Params>().map(Params::clamp).map_err(|e| e.message().to_string())
     }
 }
 
@@ -432,5 +438,8 @@ mod tests {
         assert_eq!((evil.volume_db, evil.low_cut, evil.squelch_db), (12.0, 100.0, -30.0));
         assert_eq!(evil.high_cut, Params::default().high_cut); // missing = default
         assert!(Params::from_share_code("volume_db = \"loud\"").is_err());
+        for nothing in ["", " \n", "# radio-voice-changer share code", "name = \"Bravo\""] {
+            assert!(Params::from_share_code(nothing).is_err(), "{nothing:?} would reset the sound to the default");
+        }
     }
 }
