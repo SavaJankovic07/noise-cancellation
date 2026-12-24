@@ -13,7 +13,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -115,6 +115,9 @@ fn main() -> eframe::Result {
         };
         let window = Window { app: &mut app, tray: tray.as_ref() };
         let setup = |cc: &eframe::CreationContext| {
+            if let Some(tray) = &tray {
+                tray.clicked.set(Instant::now()); // opening took a while: the second click is still queued
+            }
             // The default text font lacks → and ●; the bundled monospace font has them.
             let mut fonts = egui::FontDefinitions::default();
             fonts.families.entry(egui::FontFamily::Proportional).or_default().push("Hack".into());
@@ -151,7 +154,11 @@ struct Tray {
     shown_muted: std::cell::Cell<bool>,
     /// The app was started again: open the window.
     show_again: Arc<AtomicBool>,
+    /// When the icon was last clicked or the window opened: a double-click counts as one click.
+    clicked: std::cell::Cell<Instant>,
 }
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 const GREEN: [u8; 3] = [110, 140, 70];
 const RED: [u8; 3] = [220, 50, 50];
@@ -170,7 +177,7 @@ impl Tray {
             .build()
             .map_err(|e| eprintln!("no tray icon: {e}"))
             .ok()?;
-        Some(Self { icon, show, quit, muted, shown_muted: false.into(), show_again })
+        Some(Self { icon, show, quit, muted, shown_muted: false.into(), show_again, clicked: Instant::now().into() })
     }
 
     /// Also keeps the icon colour in step with mute, which hotkeys can change anytime.
@@ -184,7 +191,9 @@ impl Tray {
             return Some(TrayCmd::Show);
         }
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev
+                && self.clicked.replace(Instant::now()).elapsed() > DOUBLE_CLICK
+            {
                 return Some(TrayCmd::Toggle);
             }
         }
