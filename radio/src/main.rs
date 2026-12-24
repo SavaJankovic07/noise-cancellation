@@ -649,7 +649,7 @@ fn save_preset(name: &str, params: &Params) -> Result<String, String> {
     }
     let path = presets_dir().join(format!("{name}.toml"));
     std::fs::create_dir_all(presets_dir())
-        .and_then(|_| std::fs::write(&path, params.share_code()))
+        .and_then(|_| config::write(&path, &params.share_code()))
         .map_err(|e| format!("Can't save {}: {e}", path.display()))?;
     Ok(name)
 }
