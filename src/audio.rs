@@ -2,6 +2,7 @@ use crate::denoise::{Denoiser, Engine, FRAME, Live, RATE, Resampler};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::*};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 const CABLE_PLAYBACK: &str = "CABLE Input";
@@ -12,12 +13,18 @@ const HIGH: usize = 2400; // 50 ms
 const TARGET: usize = 960; // 20 ms
 
 type Prod = Arc<Mutex<Option<HeapProd<f32>>>>;
-type ErrSlot = Arc<Mutex<Option<String>>>;
+/// Why a stream died or couldn't be opened. Each opening gets a new slot, so a late error from the
+/// old stream (dropping it counts as a disconnect) can't blame the new one.
+pub(crate) type ErrSlot = Arc<Mutex<Option<String>>>;
 /// Extra effect run on each denoised frame, before the virtual mic and the monitor.
 pub type Post = Arc<Mutex<dyn FnMut(&mut [f32; FRAME]) + Send>>;
 
+/// How often `recover` tries to reopen dead streams.
+const RETRY: Duration = Duration::from_secs(2);
+
 pub struct Audio {
-    host: cpal::Host,
+    /// None while PipeWire is down.
+    host: Option<cpal::Host>,
     pub live: Arc<Live>,
     /// What apps should pick as their microphone; also hidden from our input list (feedback loop).
     pub mic: &'static str,
@@ -25,11 +32,15 @@ pub struct Audio {
     /// Feeds the virtual mic; lives for the whole app so apps never lose the device.
     out: Prod,
     mon: Prod,
-    error: ErrSlot,
-    /// Virtual mic couldn't be created (e.g. VB-CABLE missing); nothing works until fixed.
-    pub output_error: Option<String>,
+    /// The mic in use, or the one we're waiting for. Empty until there is one.
+    pub device: String,
+    engine: Engine,
+    out_error: ErrSlot,
+    capture_error: ErrSlot,
+    mon_error: ErrSlot,
+    last_try: Instant,
     #[cfg(windows)]
-    _output: Option<cpal::Stream>,
+    output: Option<cpal::Stream>,
     capture: Option<cpal::Stream>,
     monitor: Option<cpal::Stream>,
 }
@@ -37,45 +48,81 @@ pub struct Audio {
 impl Audio {
     /// `mic` names the virtual mic on Linux. Windows always uses VB-CABLE.
     pub fn new(live: Arc<Live>, mic: &'static str, post: Post) -> Self {
-        let (prod, cons) = HeapRb::<f32>::new(RING).split();
-        let error = ErrSlot::default();
-        let host = cpal::default_host();
-        #[cfg(target_os = "linux")]
-        let res = crate::linux_source::spawn(cons, mic);
-        #[cfg(windows)]
-        let (res, _output) = match open_cable(&host, cons, &error) {
-            Ok(s) => (Ok(()), Some(s)),
-            Err(e) => (Err(e), None),
-        };
-        Self {
-            output_error: res.err(),
-            host,
+        let mut audio = Self {
+            host: host(),
             live,
             mic: if cfg!(windows) { "CABLE Output" } else { mic }, // VB-CABLE's recording side
             post,
-            out: Arc::new(Mutex::new(Some(prod))),
+            out: Prod::default(),
             mon: Prod::default(),
-            error,
+            device: String::new(),
+            engine: Engine::default(),
+            out_error: ErrSlot::default(),
+            capture_error: ErrSlot::default(),
+            mon_error: ErrSlot::default(),
+            last_try: Instant::now(),
             #[cfg(windows)]
-            _output,
+            output: None,
             capture: None,
             monitor: None,
-        }
+        };
+        audio.open_output();
+        audio
     }
 
-    /// Latest async error from a stream or from startup, if any.
-    pub fn take_error(&self) -> Option<String> {
-        self.error.lock().unwrap().take()
+    /// What doesn't work right now, if anything. The virtual mic (e.g. VB-CABLE missing) comes
+    /// first: nothing works without it.
+    pub fn error(&self) -> Option<String> {
+        [&self.out_error, &self.capture_error, &self.mon_error].into_iter().find_map(|e| e.lock().unwrap().clone())
+    }
+
+    /// Reopens streams that died, e.g. because the mic was unplugged, the PC slept or PipeWire
+    /// restarted. Call it often: it does nothing unless one is down, and then tries every RETRY.
+    /// True if it tried, which also refreshes the device list.
+    pub fn recover(&mut self) -> bool {
+        let down = |e: &ErrSlot| e.lock().unwrap().is_some();
+        let (out, capture, mon) = (down(&self.out_error), down(&self.capture_error), down(&self.mon_error));
+        if !(out || capture || mon) || self.last_try.elapsed() < RETRY {
+            return false;
+        }
+        self.refresh_devices();
+        if out {
+            self.open_output();
+        }
+        if capture {
+            self.restart_capture();
+        }
+        if mon {
+            self.set_monitor(true);
+        }
+        self.last_try = Instant::now();
+        true
     }
 
     pub fn refresh_devices(&mut self) {
-        self.host = cpal::default_host(); // PipeWire host snapshots devices at creation
+        self.host = host(); // PipeWire host snapshots devices at creation
+    }
+
+    fn open_output(&mut self) {
+        let (prod, cons) = HeapRb::<f32>::new(RING).split();
+        self.out_error = ErrSlot::default();
+        #[cfg(target_os = "linux")]
+        let res = crate::linux_source::spawn(cons, self.mic, self.out_error.clone());
+        #[cfg(windows)]
+        let res = {
+            self.output = None;
+            open_cable(self.host.as_ref(), cons, &self.out_error).map(|s| self.output = Some(s))
+        };
+        match res {
+            Ok(()) => *self.out.lock().unwrap() = Some(prod),
+            Err(e) => *self.out_error.lock().unwrap() = Some(e),
+        }
     }
 
     /// Real microphones only: never our own virtual mic (feedback loop), never PipeWire's
     /// "default_input" placeholder (it follows the system default, which may be our mic).
     fn devices(&self) -> Vec<cpal::Device> {
-        let Ok(devs) = self.host.input_devices() else { return vec![] };
+        let Some(Ok(devs)) = self.host.as_ref().map(HostTrait::input_devices) else { return vec![] };
         devs.filter(|d| !d.supports_output()) // PipeWire lists sinks as duplex; keep real sources
             .filter(|d| {
                 let n = name(d);
@@ -88,23 +135,39 @@ impl Audio {
         self.devices().iter().map(name).collect()
     }
 
-    /// (Re)start capture from `device` through `engine`. None = the system default if it's a
-    /// real mic (Windows), else the first mic. Returns the device name.
-    pub fn start_capture(&mut self, device: Option<&str>, engine: Engine) -> Result<String, String> {
-        self.capture = None;
-        let mut devs = self.devices();
-        let default = self.host.default_input_device().map(|d| name(&d));
-        let i = match device {
-            Some(n) => devs.iter().position(|d| name(d) == n),
-            None => Some(devs.iter().position(|d| Some(name(d)) == default).unwrap_or(0)).filter(|_| !devs.is_empty()),
+    /// (Re)start capture from `device` through `engine`. None = the mic in use; at first the system
+    /// default if it's a real mic (Windows), else the first mic.
+    pub fn start_capture(&mut self, device: Option<&str>, engine: Engine) {
+        if let Some(d) = device {
+            self.device = d.into();
         }
-        .ok_or("input device not found")?;
+        self.engine = engine;
+        self.restart_capture();
+        self.last_try = Instant::now();
+    }
+
+    fn restart_capture(&mut self) {
+        self.capture = None;
+        self.capture_error = ErrSlot::default();
+        match self.open_capture() {
+            Ok(stream) => self.capture = Some(stream),
+            Err(e) => *self.capture_error.lock().unwrap() = Some(e),
+        }
+    }
+
+    fn open_capture(&mut self) -> Result<cpal::Stream, String> {
+        let mut devs = self.devices();
+        if self.device.is_empty() {
+            let default = self.host.as_ref().and_then(HostTrait::default_input_device).map(|d| name(&d));
+            let names = || devs.iter().map(name);
+            self.device = names().find(|n| Some(n) == default.as_ref()).or(names().next()).ok_or("no microphone found")?;
+        }
+        let i = devs.iter().position(|d| name(d) == self.device).ok_or_else(|| format!("{} isn't connected", self.device))?;
         let dev = devs.swap_remove(i);
         let cfg = dev.default_input_config().map_err(err)?;
         let ch = cfg.channels() as usize;
         let mut resampler = Resampler::new(cfg.sample_rate());
         let (tx, rx) = std::sync::mpsc::sync_channel::<[f32; FRAME]>(64);
-        spawn_denoiser(engine, rx, self.live.clone(), self.post.clone(), self.out.clone(), self.mon.clone())?;
         let (mut frame, mut n) = ([0f32; FRAME], 0);
         let config = cpal::StreamConfig {
             channels: cfg.channels(),
@@ -126,27 +189,41 @@ impl Audio {
                         });
                     }
                 },
-                reporter(&self.error),
+                reporter(&self.capture_error),
                 None,
             )
             .map_err(err)?;
+        // After the device opened: loading DeepFilterNet takes a second, too long for every retry.
+        spawn_denoiser(self.engine, rx, self.live.clone(), self.post.clone(), self.out.clone(), self.mon.clone())?;
         stream.play().map_err(err)?;
-        self.capture = Some(stream);
-        Ok(name(&dev))
+        Ok(stream)
     }
 
     /// "Hear myself": play the cleaned audio on the default output.
-    pub fn set_monitor(&mut self, on: bool) -> Result<(), String> {
+    pub fn set_monitor(&mut self, on: bool) {
         *self.mon.lock().unwrap() = None;
         self.monitor = None;
-        if on {
-            let dev = self.host.default_output_device().ok_or("no output device")?;
-            let (prod, cons) = HeapRb::<f32>::new(RING).split();
-            self.monitor = Some(play(&dev, cons, &self.error)?);
-            *self.mon.lock().unwrap() = Some(prod);
+        self.mon_error = ErrSlot::default();
+        if on && let Err(e) = self.open_monitor() {
+            *self.mon_error.lock().unwrap() = Some(e);
         }
+    }
+
+    fn open_monitor(&mut self) -> Result<(), String> {
+        let dev = self.host.as_ref().and_then(HostTrait::default_output_device).ok_or("no output device")?;
+        let (prod, cons) = HeapRb::<f32>::new(RING).split();
+        self.monitor = Some(play(&dev, cons, &self.mon_error)?);
+        *self.mon.lock().unwrap() = Some(prod);
         Ok(())
     }
+}
+
+/// On Linux only PipeWire will do: while it's down, cpal's default is raw ALSA.
+fn host() -> Option<cpal::Host> {
+    #[cfg(target_os = "linux")]
+    return cpal::host_from_id(cpal::HostId::PipeWire).ok();
+    #[cfg(windows)]
+    Some(cpal::default_host())
 }
 
 /// The denoiser runs on its own thread (DeepFilterNet's model isn't Send, and this keeps
@@ -179,8 +256,9 @@ fn spawn_denoiser(
 }
 
 #[cfg(windows)]
-fn open_cable(host: &cpal::Host, cons: HeapCons<f32>, error: &ErrSlot) -> Result<cpal::Stream, String> {
+fn open_cable(host: Option<&cpal::Host>, cons: HeapCons<f32>, error: &ErrSlot) -> Result<cpal::Stream, String> {
     let dev = host
+        .ok_or("no audio system")?
         .output_devices()
         .map_err(err)?
         .find(|d| name(d).contains(CABLE_PLAYBACK))

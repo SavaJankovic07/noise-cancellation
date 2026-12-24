@@ -1,18 +1,22 @@
 //! The virtual mic PipeWire node: an output stream with media.class=Audio/Source,
 //! which apps see as a regular microphone. It disappears when the process exits.
-use crate::audio::fill;
+use crate::audio::{ErrSlot, fill};
 use crate::denoise::RATE;
 use pipewire as pw;
 use pw::{properties::properties, spa};
 use ringbuf::HeapCons;
 
-/// `name` is what apps show, e.g. "Noise Cancelled Mic".
-pub fn spawn(cons: HeapCons<f32>, name: &'static str) -> Result<(), String> {
+/// `name` is what apps show, e.g. "Noise Cancelled Mic". Ends with an error in `error` when
+/// PipeWire does, e.g. because it restarted.
+pub fn spawn(cons: HeapCons<f32>, name: &'static str, error: ErrSlot) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if let Err(e) = run(cons, name, &tx) {
-            let _ = tx.send(Err(format!("PipeWire: {e}")));
-        }
+        let e = match run(cons, name, &tx) {
+            Ok(()) => "PipeWire: connection lost".to_string(),
+            Err(e) => format!("PipeWire: {e}"),
+        };
+        *error.lock().unwrap() = Some(e.clone());
+        let _ = tx.send(Err(e));
     });
     rx.recv().unwrap_or(Err("PipeWire thread died".into()))
 }
@@ -22,6 +26,15 @@ fn run(cons: HeapCons<f32>, name: &str, ready: &std::sync::mpsc::Sender<Result<(
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(None)?;
+    let main = mainloop.clone();
+    let _core_listener = core
+        .add_listener_local()
+        .error(move |id, _, _, _| {
+            if id == pw::core::PW_ID_CORE {
+                main.quit();
+            }
+        })
+        .register();
     let stream = pw::stream::StreamBox::new(
         &core,
         name,

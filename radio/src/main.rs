@@ -98,7 +98,7 @@ fn main() -> eframe::Result {
     let mut app = App::new(held, muted);
     if std::env::args().any(|a| a == HIDDEN)
         && let Some(tray) = &tray
-        && !tray.wait_for_show()
+        && !tray.wait_for_show(&mut app)
     {
         return Ok(());
     }
@@ -126,7 +126,7 @@ fn main() -> eframe::Result {
         }
         // The window closed (eframe returns): keep running in the tray until "Open".
         match &tray {
-            Some(tray) if !app.quit && tray.wait_for_show() => continue,
+            Some(tray) if !app.quit && tray.wait_for_show(&mut app) => continue,
             _ => return Ok(()),
         }
     }
@@ -192,8 +192,9 @@ impl Tray {
     }
 
     /// Blocks while the window is closed. False = Quit.
-    fn wait_for_show(&self) -> bool {
+    fn wait_for_show(&self, app: &mut App) -> bool {
         loop {
+            app.tick();
             #[cfg(windows)]
             noise_cancellation::tray::pump_messages();
             match self.poll() {
@@ -213,6 +214,7 @@ struct Window<'a> {
 
 impl eframe::App for Window<'_> {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.app.tick();
         match self.tray.and_then(Tray::poll) {
             Some(TrayCmd::Show) => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
             // Minimized to the taskbar (unknown on Wayland): restore it rather than hide it.
@@ -244,8 +246,8 @@ struct App {
     muted: Arc<AtomicBool>,
     keys: hotkeys::Hotkeys,
     devices: Vec<String>,
-    device: String,
-    status: String,
+    /// A microphone was picked in the list, even if it's the same one: restart it.
+    picked: bool,
     paste: String,
     share_msg: String,
     /// The on-screen "Hold to talk" button is down.
@@ -253,6 +255,7 @@ struct App {
     quit: bool,
     autolaunch: Option<AutoLaunch>,
     autostart: bool,
+    autostart_error: Option<String>,
     user_presets: Vec<(String, Params)>,
     preset_name: String,
     preset_msg: String,
@@ -286,6 +289,7 @@ impl App {
         }
         let mut app = App {
             autostart,
+            autostart_error: None,
             autolaunch,
             user_presets: load_presets(),
             preset_name: String::new(),
@@ -315,8 +319,7 @@ impl App {
                 },
             ]),
             devices: audio.input_devices(),
-            device: String::new(),
-            status: String::new(),
+            picked: false,
             paste: String::new(),
             share_msg: String::new(),
             button: false,
@@ -327,25 +330,16 @@ impl App {
             held,
             muted,
         };
-        app.restart_capture();
-        if let Err(e) = app.audio.set_monitor(app.s.monitor) {
-            app.s.monitor = false;
-            app.status = format!("Error: {e}");
-        }
+        app.audio.start_capture(app.s.input_device.as_deref(), app.s.engine);
+        app.audio.set_monitor(app.s.monitor);
         app.sync();
         app
     }
 
-    fn restart_capture(&mut self) {
-        match self.audio.start_capture(self.s.input_device.as_deref(), self.s.engine) {
-            Ok(name) => {
-                self.status = format!("{name} → {}", self.audio.mic);
-                self.device = name;
-            }
-            Err(e) => {
-                self.status = format!("Error: {e}");
-                self.device.clear();
-            }
+    /// Runs many times a second, with the window open or not.
+    fn tick(&mut self) {
+        if self.audio.recover() {
+            self.devices = self.audio.input_devices();
         }
     }
 
@@ -361,16 +355,18 @@ impl App {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
-        let status = self.audio.output_error.as_ref().map_or(self.status.clone(), |e| format!("Error: {e}"));
-        match status.starts_with("Error") {
-            true => ui.colored_label(ui.visuals().error_fg_color, status),
-            false => ui.label(status),
+        match self.audio.error().or(self.autostart_error.clone()) {
+            Some(e) => ui.colored_label(ui.visuals().error_fg_color, format!("Error: {e}")),
+            None => ui.label(format!("{} → {}", self.audio.device, self.audio.mic)),
         };
         let s = &mut self.s;
         ui.horizontal(|ui| {
-            egui::ComboBox::from_label("Microphone").selected_text(&self.device).show_ui(ui, |ui| {
+            egui::ComboBox::from_label("Microphone").selected_text(&self.audio.device).show_ui(ui, |ui| {
                 for d in &self.devices {
-                    ui.selectable_value(&mut s.input_device, Some(d.clone()), d);
+                    if ui.selectable_label(s.input_device.as_ref() == Some(d), d).clicked() {
+                        s.input_device = Some(d.clone());
+                        self.picked = true;
+                    }
                 }
             });
             if ui.button("Refresh").clicked() {
@@ -384,9 +380,8 @@ impl App {
         if let Some(a) = &self.autolaunch
             && ui.checkbox(&mut self.autostart, "Start with system (opens in the tray)").changed()
         {
-            if let Err(e) = if self.autostart { a.enable() } else { a.disable() } {
-                self.status = format!("Error: autostart: {e}");
-            }
+            let res = if self.autostart { a.enable() } else { a.disable() };
+            self.autostart_error = res.err().map(|e| format!("autostart: {e}"));
             self.autostart = a.is_enabled().unwrap_or(false);
         }
 
@@ -535,20 +530,14 @@ impl App {
 
 impl App {
     fn ui(&mut self, ui: &mut egui::Ui) {
-        if let Some(e) = self.audio.take_error() {
-            self.status = format!("Error: {e}");
-        }
         let before = self.s.clone();
         egui::CentralPanel::default().show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.draw(ui)));
+        if std::mem::take(&mut self.picked) || self.s.engine != before.engine {
+            self.audio.start_capture(self.s.input_device.as_deref(), self.s.engine);
+        }
         if self.s != before {
-            if self.s.input_device != before.input_device || self.s.engine != before.engine {
-                self.restart_capture();
-            }
-            if self.s.monitor != before.monitor
-                && let Err(e) = self.audio.set_monitor(self.s.monitor)
-            {
-                self.s.monitor = false;
-                self.status = format!("Error: {e}");
+            if self.s.monitor != before.monitor {
+                self.audio.set_monitor(self.s.monitor);
             }
             self.sync();
             config::save(APP, &self.s);

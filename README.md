@@ -31,7 +31,7 @@ Closing the window keeps the app running, so your virtual mic, push-to-talk and 
 ## Controls
 | Control | What it does |
 |---|---|
-| Microphone | Your real mic. Use *Refresh* after plugging one in |
+| Microphone | Your real mic. Use *Refresh* after plugging in a new one. If the one in use is unplugged, it starts again by itself once it's back |
 | Volume | Output level, with the radio filter on or off. The output never clips past full scale. Presets and share codes include it |
 | Hear myself | Plays the result on your speakers so you can check your setup |
 | Start with system | Launch at login, straight into the tray |

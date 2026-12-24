@@ -38,7 +38,8 @@ jobs:
           want="v$(grep -m1 '^version' radio/Cargo.toml | cut -d '"' -f 2)"
           [ "$RELEASE" = "$want" ] || { echo "::error::Asked to release $RELEASE, but Cargo.toml says $want"; exit 1; }
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libasound2-dev libclang-dev pkg-config
+        # pipewire itself is for tests/pipewire.rs
+        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libasound2-dev libclang-dev pkg-config pipewire
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --workspace
