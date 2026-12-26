@@ -90,7 +90,7 @@ impl Denoiser {
         let model = match engine {
             Engine::DeepFilterNet => {
                 let df = DfTract::new(DfParams::default(), &RuntimeParams::default())
-                    .map_err(|e| format!("DeepFilterNet failed to load: {e}"))?;
+                    .map_err(|e| format!("DeepFilterNet failed to load: {e:#}"))?;
                 assert_eq!(df.hop_size, FRAME);
                 Model::Deep(Box::new(df), 100.0)
             }

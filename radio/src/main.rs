@@ -13,7 +13,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -76,16 +76,18 @@ impl Default for Settings {
 }
 
 fn main() -> eframe::Result {
-    let instance = noise_cancellation::instance::claim(APP, &["ptt", "toggle-mute"]);
+    let instance = noise_cancellation::instance::claim(APP, &["ptt", "toggle-mute", "show"]);
     let (held, muted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let show = Arc::new(AtomicBool::new(false));
     // `radio-voice-changer --ptt` / `--toggle-mute`: for desktops without a shortcut portal.
     #[cfg(unix)]
     {
-        let (held, muted) = (held.clone(), muted.clone());
+        let (held, muted, show) = (held.clone(), muted.clone(), show.clone());
         std::thread::spawn(move || {
             loop {
                 match instance.received() {
                     Some("ptt") => drop(held.fetch_xor(true, Relaxed)),
+                    Some("show") => show.store(true, Relaxed),
                     Some(_) => drop(muted.fetch_xor(true, Relaxed)),
                     None => std::thread::sleep(Duration::from_millis(20)),
                 }
@@ -94,11 +96,11 @@ fn main() -> eframe::Result {
     }
     #[cfg(windows)]
     drop(instance);
-    let tray = Tray::new(muted.clone());
+    let tray = Tray::new(muted.clone(), show);
     let mut app = App::new(held, muted);
     if std::env::args().any(|a| a == HIDDEN)
         && let Some(tray) = &tray
-        && !tray.wait_for_show()
+        && !tray.wait_for_show(&mut app)
     {
         return Ok(());
     }
@@ -113,6 +115,9 @@ fn main() -> eframe::Result {
         };
         let window = Window { app: &mut app, tray: tray.as_ref() };
         let setup = |cc: &eframe::CreationContext| {
+            if let Some(tray) = &tray {
+                tray.clicked.set(Instant::now()); // opening took a while: the second click is still queued
+            }
             // The default text font lacks → and ●; the bundled monospace font has them.
             let mut fonts = egui::FontDefinitions::default();
             fonts.families.entry(egui::FontFamily::Proportional).or_default().push("Hack".into());
@@ -126,7 +131,7 @@ fn main() -> eframe::Result {
         }
         // The window closed (eframe returns): keep running in the tray until "Open".
         match &tray {
-            Some(tray) if !app.quit && tray.wait_for_show() => continue,
+            Some(tray) if !app.quit && desktop_has_tray() && tray.wait_for_show(&mut app) => continue,
             _ => return Ok(()),
         }
     }
@@ -147,14 +152,20 @@ struct Tray {
     quit: MenuItem,
     muted: Arc<AtomicBool>,
     shown_muted: std::cell::Cell<bool>,
+    /// The app was started again: open the window.
+    show_again: Arc<AtomicBool>,
+    /// When the icon was last clicked or the window opened: a double-click counts as one click.
+    clicked: std::cell::Cell<Instant>,
 }
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 const GREEN: [u8; 3] = [110, 140, 70];
 const RED: [u8; 3] = [220, 50, 50];
 
 impl Tray {
-    /// None when the desktop has no tray: closing the window then quits.
-    fn new(muted: Arc<AtomicBool>) -> Option<Self> {
+    /// None without D-Bus: closing the window then quits.
+    fn new(muted: Arc<AtomicBool>, show_again: Arc<AtomicBool>) -> Option<Self> {
         let (show, quit) = (MenuItem::new("Open", true, None), MenuItem::new("Quit", true, None));
         let menu = Menu::new();
         menu.append_items(&[&show, &quit]).ok()?;
@@ -166,7 +177,7 @@ impl Tray {
             .build()
             .map_err(|e| eprintln!("no tray icon: {e}"))
             .ok()?;
-        Some(Self { icon, show, quit, muted, shown_muted: false.into() })
+        Some(Self { icon, show, quit, muted, shown_muted: false.into(), show_again, clicked: Instant::now().into() })
     }
 
     /// Also keeps the icon colour in step with mute, which hotkeys can change anytime.
@@ -176,8 +187,13 @@ impl Tray {
             let _ = self.icon.set_icon(Some(noise_cancellation::tray::dot(if muted { RED } else { GREEN })));
             let _ = self.icon.set_tooltip(Some(if muted { "Radio Voice Changer (muted)" } else { "Radio Voice Changer" }));
         }
+        if self.show_again.swap(false, Relaxed) {
+            return Some(TrayCmd::Show);
+        }
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev
+                && self.clicked.replace(Instant::now()).elapsed() > DOUBLE_CLICK
+            {
                 return Some(TrayCmd::Toggle);
             }
         }
@@ -192,8 +208,9 @@ impl Tray {
     }
 
     /// Blocks while the window is closed. False = Quit.
-    fn wait_for_show(&self) -> bool {
+    fn wait_for_show(&self, app: &mut App) -> bool {
         loop {
+            app.tick();
             #[cfg(windows)]
             noise_cancellation::tray::pump_messages();
             match self.poll() {
@@ -205,6 +222,21 @@ impl Tray {
     }
 }
 
+/// Without one (e.g. GNOME without the AppIndicator extension) the icon is just invisible, and
+/// closing the window has to quit, or the app would keep listening with no way to stop it.
+fn desktop_has_tray() -> bool {
+    #[cfg(target_os = "linux")]
+    return async_io::block_on(async {
+        use ashpd::zbus::{Connection, fdo::DBusProxy, names::BusName};
+        let bus = Connection::session().await?;
+        let tray = BusName::from_static_str("org.kde.StatusNotifierWatcher")?;
+        Ok::<_, ashpd::zbus::Error>(DBusProxy::new(&bus).await?.name_has_owner(tray).await?)
+    })
+    .unwrap_or(false);
+    #[cfg(windows)]
+    true
+}
+
 /// One opening of the window. Audio and settings live in `App`, which outlives it.
 struct Window<'a> {
     app: &'a mut App,
@@ -213,14 +245,19 @@ struct Window<'a> {
 
 impl eframe::App for Window<'_> {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // Polls tray clicks, push-to-talk/mute state, and dead audio streams; animates the meters.
+        // Here and not in `ui`, which isn't called while the window is minimized.
+        ctx.request_repaint_after(Duration::from_millis(50));
+        self.app.tick();
         match self.tray.and_then(Tray::poll) {
-            Some(TrayCmd::Show) => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
-            // Minimized to the taskbar (unknown on Wayland): restore it rather than hide it.
-            Some(TrayCmd::Toggle) if ctx.input(|i| i.viewport().minimized == Some(true)) => {
+            // Back to the tray, but if it's minimized to the taskbar (unknown on Wayland), restore it.
+            Some(TrayCmd::Toggle) if ctx.input(|i| i.viewport().minimized != Some(true)) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(TrayCmd::Show | TrayCmd::Toggle) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
-            Some(TrayCmd::Toggle) => ctx.send_viewport_cmd(egui::ViewportCommand::Close), // back to the tray
             Some(TrayCmd::Quit) => {
                 self.app.quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -231,8 +268,6 @@ impl eframe::App for Window<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.app.ui(ui);
-        // Polls tray clicks, push-to-talk/mute state, and async audio errors; animates the meters.
-        ui.ctx().request_repaint_after(Duration::from_millis(50));
     }
 }
 
@@ -244,8 +279,8 @@ struct App {
     muted: Arc<AtomicBool>,
     keys: hotkeys::Hotkeys,
     devices: Vec<String>,
-    device: String,
-    status: String,
+    /// A microphone was picked in the list, even if it's the same one: restart it.
+    picked: bool,
     paste: String,
     share_msg: String,
     /// The on-screen "Hold to talk" button is down.
@@ -253,6 +288,7 @@ struct App {
     quit: bool,
     autolaunch: Option<AutoLaunch>,
     autostart: bool,
+    autostart_error: Option<String>,
     user_presets: Vec<(String, Params)>,
     preset_name: String,
     preset_msg: String,
@@ -277,7 +313,8 @@ impl App {
             eprintln!("can't create {}: {e}", presets_dir().display());
         }
         let autolaunch = std::env::current_exe().ok().and_then(|exe| {
-            AutoLaunchBuilder::new().set_app_name(APP).set_app_path(exe.to_str()?).set_args(&[HIDDEN]).build().ok()
+            let exe = format!("\"{}\"", exe.to_str()?); // written as is, and the path can have spaces
+            AutoLaunchBuilder::new().set_app_name(APP).set_app_path(&exe).set_args(&[HIDDEN]).build().ok()
         });
         let autostart = autolaunch.as_ref().is_some_and(|a| a.is_enabled().unwrap_or(false));
         // Point "Start with system" at this copy, e.g. after switching from a download to an install.
@@ -286,6 +323,7 @@ impl App {
         }
         let mut app = App {
             autostart,
+            autostart_error: None,
             autolaunch,
             user_presets: load_presets(),
             preset_name: String::new(),
@@ -315,8 +353,7 @@ impl App {
                 },
             ]),
             devices: audio.input_devices(),
-            device: String::new(),
-            status: String::new(),
+            picked: false,
             paste: String::new(),
             share_msg: String::new(),
             button: false,
@@ -327,25 +364,16 @@ impl App {
             held,
             muted,
         };
-        app.restart_capture();
-        if let Err(e) = app.audio.set_monitor(app.s.monitor) {
-            app.s.monitor = false;
-            app.status = format!("Error: {e}");
-        }
+        app.audio.start_capture(app.s.input_device.as_deref(), app.s.engine);
+        app.audio.set_monitor(app.s.monitor);
         app.sync();
         app
     }
 
-    fn restart_capture(&mut self) {
-        match self.audio.start_capture(self.s.input_device.as_deref(), self.s.engine) {
-            Ok(name) => {
-                self.status = format!("{name} → {}", self.audio.mic);
-                self.device = name;
-            }
-            Err(e) => {
-                self.status = format!("Error: {e}");
-                self.device.clear();
-            }
+    /// Runs many times a second, with the window open or not.
+    fn tick(&mut self) {
+        if self.audio.recover() {
+            self.devices = self.audio.input_devices();
         }
     }
 
@@ -361,16 +389,18 @@ impl App {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
-        let status = self.audio.output_error.as_ref().map_or(self.status.clone(), |e| format!("Error: {e}"));
-        match status.starts_with("Error") {
-            true => ui.colored_label(ui.visuals().error_fg_color, status),
-            false => ui.label(status),
+        match self.audio.error().or(self.autostart_error.clone()) {
+            Some(e) => ui.colored_label(ui.visuals().error_fg_color, format!("Error: {e}")),
+            None => ui.label(format!("{} → {}", self.audio.device, self.audio.mic)),
         };
         let s = &mut self.s;
         ui.horizontal(|ui| {
-            egui::ComboBox::from_label("Microphone").selected_text(&self.device).show_ui(ui, |ui| {
+            egui::ComboBox::from_label("Microphone").selected_text(&self.audio.device).show_ui(ui, |ui| {
                 for d in &self.devices {
-                    ui.selectable_value(&mut s.input_device, Some(d.clone()), d);
+                    if ui.selectable_label(s.input_device.as_ref() == Some(d), d).clicked() {
+                        s.input_device = Some(d.clone());
+                        self.picked = true;
+                    }
                 }
             });
             if ui.button("Refresh").clicked() {
@@ -384,9 +414,8 @@ impl App {
         if let Some(a) = &self.autolaunch
             && ui.checkbox(&mut self.autostart, "Start with system (opens in the tray)").changed()
         {
-            if let Err(e) = if self.autostart { a.enable() } else { a.disable() } {
-                self.status = format!("Error: autostart: {e}");
-            }
+            let res = if self.autostart { a.enable() } else { a.disable() };
+            self.autostart_error = res.err().map(|e| format!("autostart: {e}"));
             self.autostart = a.is_enabled().unwrap_or(false);
         }
 
@@ -449,10 +478,15 @@ impl App {
         ui.heading("Radio filter");
         ui.checkbox(&mut s.filter, "On");
         ui.add_enabled_ui(s.filter, |ui| {
+            // Before the list opens, which is when it takes its size.
+            let list = ui.make_persistent_id(egui::IdSalt::new("preset"));
+            if ui.ctx().read_response(list).is_some_and(|r| r.clicked()) {
+                self.user_presets = load_presets(); // files can be added or deleted by hand
+            }
             let builtin = PRESETS.iter().map(|(n, p)| (*n, p));
             let mut all = builtin.chain(self.user_presets.iter().map(|(n, p)| (n.as_str(), p)));
             let preset = all.clone().find(|(_, p)| **p == s.params).map_or("Custom", |(n, _)| n);
-            egui::ComboBox::from_label("Preset").selected_text(preset).show_ui(ui, |ui| {
+            egui::ComboBox::new("preset", "Preset").selected_text(preset).show_ui(ui, |ui| {
                 for (name, p) in all.by_ref() {
                     ui.selectable_value(&mut s.params, *p, name);
                 }
@@ -468,7 +502,6 @@ impl App {
                 }
                 if ui.button("Open presets folder").clicked() {
                     open_folder(&presets_dir());
-                    self.user_presets = load_presets(); // pick up files added by hand
                 }
             });
             if !self.preset_msg.is_empty() {
@@ -512,7 +545,8 @@ impl App {
                 ui.ctx().copy_text(s.params.share_code());
                 self.share_msg = "Copied. Paste it to your friends.".into();
             }
-            if ui.button("Apply pasted code").clicked() {
+            let pasted = !self.paste.trim().is_empty(); // it's cleared once applied: a double-click applies it once
+            if ui.add_enabled(pasted, egui::Button::new("Apply pasted code")).clicked() {
                 self.share_msg = match Params::from_share_code(&self.paste) {
                     Ok(p) => {
                         s.params = p;
@@ -535,20 +569,14 @@ impl App {
 
 impl App {
     fn ui(&mut self, ui: &mut egui::Ui) {
-        if let Some(e) = self.audio.take_error() {
-            self.status = format!("Error: {e}");
-        }
         let before = self.s.clone();
         egui::CentralPanel::default().show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.draw(ui)));
+        if std::mem::take(&mut self.picked) || self.s.engine != before.engine {
+            self.audio.start_capture(self.s.input_device.as_deref(), self.s.engine);
+        }
         if self.s != before {
-            if self.s.input_device != before.input_device || self.s.engine != before.engine {
-                self.restart_capture();
-            }
-            if self.s.monitor != before.monitor
-                && let Err(e) = self.audio.set_monitor(self.s.monitor)
-            {
-                self.s.monitor = false;
-                self.status = format!("Error: {e}");
+            if self.s.monitor != before.monitor {
+                self.audio.set_monitor(self.s.monitor);
             }
             self.sync();
             config::save(APP, &self.s);
@@ -626,15 +654,20 @@ fn save_preset(name: &str, params: &Params) -> Result<String, String> {
     }
     let path = presets_dir().join(format!("{name}.toml"));
     std::fs::create_dir_all(presets_dir())
-        .and_then(|_| std::fs::write(&path, params.share_code()))
+        .and_then(|_| config::write(&path, &params.share_code()))
         .map_err(|e| format!("Can't save {}: {e}", path.display()))?;
     Ok(name)
 }
 
-/// A plain file name: no path separators, characters Windows forbids, or leading dots.
+/// A plain file name: no path separators, characters or names Windows forbids, or leading dots.
 fn safe_file_name(name: &str) -> String {
     let name: String = name.chars().filter(|c| !r#"/\:*?"<>|"#.contains(*c) && !c.is_control()).collect();
-    name.trim().trim_start_matches('.').trim().to_string()
+    let name = name.trim().trim_start_matches('.').trim();
+    // Windows takes these for devices, with any extension.
+    let device = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    let numbered = |p| device.strip_prefix(p).is_some_and(|n| n.len() == 1 && ('1'..='9').contains(&n.chars().next().unwrap()));
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&device.as_str()) || numbered("COM") || numbered("LPT");
+    if reserved { format!("_{name}") } else { name.to_string() }
 }
 
 fn open_folder(path: &Path) {
@@ -652,5 +685,8 @@ mod tests {
         assert_eq!(super::safe_file_name(" ..hidden "), "hidden");
         assert_eq!(super::safe_file_name("C:\\Squad <Alpha>?"), "CSquad Alpha");
         assert_eq!(super::safe_file_name("..."), "");
+        for (name, safe) in [("COM1", "_COM1"), ("nul", "_nul"), ("Aux.2", "_Aux.2"), ("COM10", "COM10"), ("Convoy", "Convoy")] {
+            assert_eq!(super::safe_file_name(name), safe);
+        }
     }
 }

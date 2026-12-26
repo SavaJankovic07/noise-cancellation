@@ -9,7 +9,8 @@ pub struct Instance {
     cmds: &'static [&'static str],
 }
 
-/// Exits if this process is a `--<cmd>` client or a second instance.
+/// Exits if this process is a `--<cmd>` client or a second instance. Started without arguments,
+/// a second instance sends "show" to the first.
 #[cfg(unix)]
 pub fn claim(app: &str, cmds: &'static [&'static str]) -> Instance {
     use std::os::unix::net::UnixDatagram;
@@ -23,7 +24,8 @@ pub fn claim(app: &str, cmds: &'static [&'static str]) -> Instance {
         return Instance { sock: None, cmds };
     };
     let path = std::path::Path::new(&dir).join(format!("{app}.sock"));
-    if UnixDatagram::unbound().and_then(|c| c.send_to(send.unwrap_or("ping").as_bytes(), &path)).is_ok() {
+    let msg = send.unwrap_or(if std::env::args().len() > 1 { "ping" } else { "show" });
+    if UnixDatagram::unbound().and_then(|c| c.send_to(msg.as_bytes(), &path)).is_ok() {
         if send.is_none() {
             eprintln!("{app} is already running");
         }

@@ -9,7 +9,7 @@
           -out radio-voice-changer-windows-x86_64.msi
 
   Installs for all users into Program Files with a Start menu shortcut. A newer MSI replaces an
-  older one in place. Settings in %APPDATA%\radio-voice-changer survive uninstalling.
+  older one in the same folder. Settings in %APPDATA%\radio-voice-changer survive uninstalling.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <!-- Never change the UpgradeCode: it's how a new version finds the old one to replace. -->
@@ -26,6 +26,11 @@
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/SavaJankovic07/noise-cancellation" />
 
+    <!-- The folder chosen last time, which the App component writes down for the next version. -->
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch Id="LastFolder" Root="HKLM" Key="Software\Radio Voice Changer" Name="InstallFolder" Type="raw" Win64="yes" />
+    </Property>
+
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="INSTALLFOLDER" Name="Radio Voice Changer" />
@@ -40,6 +45,7 @@
                     Description="AI noise cancellation and a radio voice effect for your microphone"
                     WorkingDirectory="INSTALLFOLDER" Icon="AppIcon.ico" Advertise="yes" />
         </File>
+        <RegistryValue Root="HKLM" Key="Software\Radio Voice Changer" Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" />
       </Component>
     </DirectoryRef>
 
